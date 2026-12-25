@@ -1,20 +1,24 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderReplayEntry,
   type ProviderReplayTranscript,
-} from "@t3tools/contracts";
-import { makeCellAdapterV2, type CellTransport } from "@t3tools/provider-cell/server";
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { CellSettings } from "@t3tools/provider-cell/settings";
-import { CELL_REPLAY_PROTOCOL, makeReplayCellTransport } from "@t3tools/provider-cell/testing";
+import {
+  CELL_REPLAY_PROTOCOL,
+  makeCellAdapter,
+  makeReplayCellTransport,
+  type CellTransport,
+} from "@t3tools/provider-cell/testing";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
-import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import type { OrchestratorV2ProviderReplayHarness } from "../../../testkit/ProviderReplayHarness.ts";
 import * as ProviderAdapterRegistry from "../ProviderAdapterRegistry.ts";
-import type { OrchestratorV2ProviderReplayHarness } from "../testkit/ProviderReplayHarness.ts";
 
 export const CELL_PROVIDER_KIND = "cell";
 
@@ -38,7 +42,7 @@ class CellReplayTranscriptDecodeError extends Schema.TaggedError<CellReplayTrans
   }
 }
 
-/** The base URL only shapes request URLs; replay matches paths, so any origin will do. */
+/** Replay matches paths alone, so any origin will do. */
 const CELL_REPLAY_SETTINGS = Schema.decodeSync(CellSettings)({
   enabled: true,
   baseUrl: "https://cell.replay.test",
@@ -51,16 +55,22 @@ export function layer(input: {
   return ProviderAdapterRegistry.layerFromAdaptersEffect(
     Effect.gen(function* () {
       return [
-        yield* makeCellAdapterV2({
+        yield* makeCellAdapter({
           instanceId: ProviderInstanceId.make(CELL_PROVIDER_KIND),
           settings: input.settings ?? CELL_REPLAY_SETTINGS,
           transport: input.transport,
-          // Same queue the continuation worker drains when the fixture runs it.
-          continuationRequests: yield* ProviderContinuationRequests.ProviderContinuationRequests,
         }),
       ];
     }),
-  ).pipe(Layer.provide(IdAllocator.layer));
+  ).pipe(
+    Layer.provide(IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layer))),
+    Layer.provide(
+      Layer.succeed(
+        ProviderEventLoggers.ProviderEventLoggers,
+        ProviderEventLoggers.NoOpProviderEventLoggers,
+      ),
+    ),
+  );
 }
 
 export const CellOrchestratorReplayHarness: OrchestratorV2ProviderReplayHarness<

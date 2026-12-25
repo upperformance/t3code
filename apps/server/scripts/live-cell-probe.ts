@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalConsole:off globalConsoleInEffect:off preferSchemaOverJson:off - a live probe driver that prints what it sees.
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-console, effecttsgo/global-console-in-effect, effecttsgo/global-json-in-effect -- a live probe that serves stand-ins and prints what it sees
 /**
  * Runs the cell provider's status probe against a live tenant (with --token, and without one) and
  * stand-ins for old protocols, a non-cell server, a closed port, a 401 and a failing-closed 503.
@@ -7,8 +7,8 @@
 import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeWS from "@effect/platform-node/NodeWS";
-import { checkCellProviderStatus, makeHttpCellTransport } from "@t3tools/provider-cell/server";
 import { CellSettings } from "@t3tools/provider-cell/settings";
+import { checkCellProviderStatus, makeHttpCellTransport } from "@t3tools/provider-cell/testing";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";

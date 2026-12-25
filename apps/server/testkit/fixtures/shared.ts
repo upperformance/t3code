@@ -291,6 +291,11 @@ export const CLAUDE_MODEL_SELECTION = {
   model: "claude-sonnet-4-6",
 } satisfies ModelSelection;
 
+export const CELL_MODEL_SELECTION = {
+  instanceId: ProviderInstanceId.make("cell"),
+  model: "gpt-6-astra",
+} satisfies ModelSelection;
+
 export const CURSOR_MODEL_SELECTION = {
   instanceId: ProviderInstanceId.make("cursor"),
   model: "composer-2.5",
