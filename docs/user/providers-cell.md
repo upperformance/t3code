@@ -12,7 +12,7 @@ A cell is a project that runs entirely on a [vim.app](https://vim.app) tenant: i
 Then pick Cell in a thread's model picker, and set the thread to **Full access**.
 
 - **Token**: It lasts 90 days. It ends earlier when the tenant's passphrase is reset with a new invite code or when the operator suspends the tenant, and never works again after that. Provider status and the thread then say so: create a new token and paste it in. Logging out in the browser does not end a token.
-- **A server of your own**: Use its address as the **Base URL**. A tenant without a login needs no token.
+- **A server of your own**: Use its address as the **Base URL**. A tenant without a login needs no token. For one with a login use `https`, unless it runs on the environment's own machine: over plain `http` the token travels unencrypted.
 - **Older tenants**: T3 Code needs cell protocol 3 or later. Provider status names the protocol an older tenant speaks; its operator has to update it.
 
 ## How a thread works
@@ -33,7 +33,7 @@ Then pick Cell in a thread's model picker, and set the thread to **Full access**
 - **Forks and side chats** get the conversation but none of the files: they start with a cell of their own, which is empty. The same holds for a thread you switch to Cell from another provider. A thread that you switch back to Cell goes on in the cell it had, and its agent learns what was said meanwhile. **Rewind** is not available.
 - **Fresh sessions**: A cell has one conversation, so `/clear`, and a schedule that starts a fresh session in the same thread, send nothing: the message fails with a note. Choose **New conversation** on the tenant's page to start over with the same files, or start a new thread.
 - **Compaction**: The cell shortens a long conversation by itself; there is no `/compact`.
-- **T3 Code's tools** and your MCP servers do not reach a cell, so its agent cannot link pull requests or delegate to T3 threads.
+- **T3 Code's tools** and your MCP servers do not reach a cell, so its agent cannot link pull requests, delegate to T3 threads, or return the structured result that a [workflow](./workflows.md) asks for.
 - **Text generation** for thread titles and commit messages uses another provider, and a cell [suggests no next prompt](./composer.md#suggested-next-prompt).
 
 ## Limits of a tenant

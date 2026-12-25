@@ -26,7 +26,8 @@ project's files itself, and works on whether or not T3 listens. Three things fol
   `ProviderAdapterThreadInUseError`, whose message is the cell's reason), and never deletes one.
 - **Its work outlives T3's sessions.** A closed socket, a released session or a stopped server ends
   nothing in the cell. Whatever T3 wants ended it must ask for, and what it does not end it must be
-  able to take back.
+  able to take back. Changing an instance's address or token does end a turn in progress: T3 replaces
+  the instance, and its interrupt cancels the run.
 
 An instance is a tenant's base URL, an API token and the prefix. There is no default instance, since
 one without a URL can do nothing.
@@ -80,8 +81,8 @@ that cannot be read breaks the connection when it is live, and is skipped in the
 only present it again.
 
 The adapter sends one empty message as its socket opens. On workerd a close the cell makes reaches a
-client that never sent anything only 10 to 30 seconds later, and with it the 4401 that says the
-login ended. Every version of the cell ignores the message.
+client that never sent anything 10 to 40 seconds late, and with it the 4401 that says the login
+ended. Every version of the cell ignores the message.
 
 ## Which events are T3's
 
@@ -121,7 +122,8 @@ delegated tasks running.
   stopped run ends. Without more, Stop would so set the agent to work again. From Stop until the
   next prompt, T3's or another client's, the adapter cancels such runs unseen, and Stop returns once
   the cell does nothing any more. What the run would have told the agent stays in the task's record,
-  where `task_status` reads it, and on the task's row.
+  where `task_status` reads it, and on the task's row. A run another client had in progress goes on,
+  but the report of a task it delegates afterwards is cancelled in the same way.
 - **Stopping one task** is not a Stop of the agent: it hears of it, and its answer is a new turn.
 
 A run cancelled in the cell by another client, or ended by the user on the tenant's page, is an
@@ -138,7 +140,8 @@ conversation was reset.
 A continuation the user cancels while it is queued ends its run in the cell. One that T3 clears for
 another reason does not: its result is in the cell's transcript.
 
-Rows of a task that settles while no turn is active are stored through `sessionScoped` updates. Task
+A finished turn's run listens on while the last roster it was sent lists work, and stores the rows of
+a task that settles then. Without one, the adapter's update of the thread is `sessionScoped`. Task
 rows have ids derived from the thread and the task's id, not from a turn, so a task that ends
 sessions later settles the row that showed it start.
 
