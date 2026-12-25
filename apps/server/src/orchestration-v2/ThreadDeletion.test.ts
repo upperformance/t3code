@@ -1,29 +1,32 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
   EventId,
   MessageId,
   NodeId,
-  type OrchestrationV2Run,
-  type OrchestrationV2ThreadProjection,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
+  ProviderTurnId,
   RunAttemptId,
   RunId,
   RuntimeRequestId,
   ThreadId,
-  TurnItemId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2Run,
+  OrchestrationV2ThreadProjection,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 
-import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { applyToProjection, emptyProjection } from "./ProjectionStore.ts";
 import { planThreadDeletion } from "./ThreadDeletion.ts";
+import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 
 const threadId = ThreadId.make("thread:delete-plan");
 const providerInstanceId = ProviderInstanceId.make("codex");
@@ -223,7 +226,7 @@ it.effect("cancels active work without reviving a run while disposing delegated 
       (event) => event.type === "run.updated" && event.payload.id === queuedRun.id,
     );
     assert.lengthOf(queuedRunUpdates, 1);
-  }).pipe(Effect.provide(IdAllocator.layer)),
+  }).pipe(Effect.provide(IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)))),
 );
 
 it.effect("queues provider and resource cleanup and preserves an earlier deletion timestamp", () =>
@@ -239,7 +242,7 @@ it.effect("queues provider and resource cleanup and preserves an earlier deletio
         status: status === "running" ? "running" : status === "stopped" ? "stopped" : "error",
         cwd: "/workspace/feature",
         model: null,
-        capabilities: CodexProviderCapabilitiesV2,
+        capabilities: CodexProviderCapabilities,
         createdAt,
         updatedAt: createdAt,
         lastError: null,
@@ -280,7 +283,7 @@ it.effect("queues provider and resource cleanup and preserves an earlier deletio
     assert.deepEqual(deleted.thread.deletedAt, createdAt);
     assert.deepEqual(
       deleted.providerSessions.map((session) => session.status),
-      ["stopped", "error"],
+      ["stopped"],
     );
     assert.deepEqual(
       plan.effects.map((effect) => effect.request),
@@ -290,169 +293,73 @@ it.effect("queues provider and resource cleanup and preserves an earlier deletio
           providerSessionId: ProviderSessionId.make("session:delete-plan:running"),
           detail: "Thread deleted.",
           revokeMcpCredential: true,
-          cancelBackgroundWork: true,
+        },
+        {
+          type: "provider-session.detach",
+          providerSessionId: ProviderSessionId.make("session:delete-plan:error"),
+          detail: "Thread deleted.",
+          revokeMcpCredential: true,
         },
         { type: "scheduled-tasks.cleanup" },
         { type: "terminal.cleanup" },
         { type: "preview.cleanup" },
         { type: "attachment.cleanup", attachmentIds: ["shared_file"] },
+        { type: "thread-content.purge" },
       ],
     );
-  }).pipe(Effect.provide(IdAllocator.layer)),
+  }).pipe(Effect.provide(IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)))),
 );
 
-it.effect(
-  "settles the open rows of a provider-native subagent that outlived its run and asks its provider to stop the task",
-  () =>
-    Effect.gen(function* () {
-      const base = makeProjection();
-      // The run that delegated the task completed long ago; the task runs on in the provider.
-      const completedRun = base.runs.find((run) => run.status === "completed")!;
-      const taskId = NodeId.make("task:delete-plan:native");
-      const itemId = TurnItemId.make("item:delete-plan:native");
-      const sessionId = ProviderSessionId.make("session:delete-plan:native");
-      const taskRef = { driver, nativeId: "ab12", strength: "strong" as const };
-      const projection: OrchestrationV2ThreadProjection = {
-        ...base,
-        providerSessions: [
-          {
-            id: sessionId,
-            driver,
-            providerInstanceId,
-            status: "ready",
-            cwd: "/workspace/feature",
-            model: null,
-            capabilities: CodexProviderCapabilitiesV2,
-            createdAt,
-            updatedAt: createdAt,
-            lastError: null,
-          },
-        ],
-        providerThreads: [
-          {
-            id: providerThreadId,
-            driver,
-            providerInstanceId,
-            providerSessionId: sessionId,
-            appThreadId: threadId,
-            ownerNodeId: null,
-            nativeThreadRef: { driver, nativeId: "t3-cell", strength: "strong" },
-            nativeConversationHeadRef: null,
-            status: "idle",
-            firstRunOrdinal: 1,
-            lastRunOrdinal: 6,
-            handoffIds: [],
-            forkedFrom: null,
-            createdAt,
-            updatedAt: createdAt,
-            pendingBackgroundTasks: [{ taskId: "ab12", kind: "subagent", description: "review" }],
-          },
-        ],
-        nodes: [
-          ...base.nodes,
-          {
-            id: taskId,
-            threadId,
-            runId: completedRun.id,
-            parentNodeId: completedRun.rootNodeId!,
-            rootNodeId: completedRun.rootNodeId!,
-            kind: "subagent",
-            status: "running",
-            countsForRun: false,
-            providerThreadId,
-            providerTurnId: null,
-            nativeItemRef: taskRef,
-            runtimeRequestId: null,
-            checkpointScopeId: null,
-            startedAt: createdAt,
-            completedAt: null,
-          },
-        ],
-        subagents: [
-          {
-            id: taskId,
-            threadId,
-            runId: completedRun.id,
-            parentNodeId: completedRun.rootNodeId!,
-            origin: "provider_native",
-            createdBy: "agent",
-            driver,
-            providerInstanceId,
-            providerThreadId,
-            childThreadId: null,
-            nativeTaskRef: taskRef,
-            prompt: "review",
-            title: "review",
-            model: null,
-            status: "running",
-            result: null,
-            startedAt: createdAt,
-            completedAt: null,
-            updatedAt: createdAt,
-          },
-        ],
-        turnItems: [
-          {
-            id: itemId,
-            threadId,
-            runId: completedRun.id,
-            nodeId: taskId,
-            providerThreadId,
-            providerTurnId: null,
-            nativeItemRef: taskRef,
-            parentItemId: null,
-            ordinal: 601,
-            status: "running",
-            title: "review",
-            startedAt: createdAt,
-            completedAt: null,
-            updatedAt: createdAt,
-            type: "subagent",
-            subagentId: taskId,
-            origin: "provider_native",
-            driver,
-            providerInstanceId,
-            childThreadId: null,
-            prompt: "review",
-            result: null,
-          },
-        ],
-      };
-      const plan = yield* planThreadDeletion({
-        command,
-        projection,
-        attachmentIds: [],
-        now: deletedAt,
-        idAllocator: yield* IdAllocator.IdAllocatorV2,
-      });
-      const deleted = plan.events.reduce(applyToProjection, projection);
-      assert.deepEqual(
-        deleted.subagents.map((task) => [task.status, task.completedAt]),
-        [["cancelled", deletedAt]],
-      );
-      assert.equal(deleted.nodes.find((node) => node.id === taskId)?.status, "cancelled");
-      assert.equal(deleted.turnItems.find((item) => item.id === itemId)?.status, "cancelled");
-      assert.deepEqual(deleted.providerThreads[0]?.pendingBackgroundTasks, []);
-      assert.equal(
-        deleted.runs.find((run) => run.id === completedRun.id)?.status,
-        "completed",
-        "the run that delegated is left as it was",
-      );
-      // Each row is settled once, and the provider is asked to stop the task before it is detached.
-      assert.lengthOf(
-        plan.events.filter((event) => event.type === "subagent.updated"),
-        1,
-      );
-      assert.lengthOf(
-        plan.events.filter((event) => event.type === "node.updated" && event.payload.id === taskId),
-        1,
-      );
-      assert.deepEqual(plan.effects[0]?.request, {
-        type: "provider-session.detach",
-        providerSessionId: sessionId,
-        detail: "Thread deleted.",
-        revokeMcpCredential: true,
-        cancelBackgroundWork: true,
-      });
-    }).pipe(Effect.provide(IdAllocator.layer)),
+it.effect("ends the running provider turn and thread of a run it cancels", () =>
+  Effect.gen(function* () {
+    const base = makeProjection();
+    const runningRun = base.runs.find((run) => run.status === "running")!;
+    const projection: OrchestrationV2ThreadProjection = {
+      ...base,
+      providerTurns: [
+        {
+          id: ProviderTurnId.make("provider-turn:delete-plan:running"),
+          providerThreadId,
+          nodeId: runningRun.rootNodeId!,
+          runAttemptId: runningRun.activeAttemptId,
+          nativeTurnRef: null,
+          ordinal: 1,
+          status: "running",
+          startedAt: createdAt,
+          completedAt: null,
+        },
+      ],
+      providerThreads: [
+        {
+          id: providerThreadId,
+          driver,
+          providerInstanceId,
+          providerSessionId: null,
+          appThreadId: threadId,
+          ownerNodeId: null,
+          nativeThreadRef: null,
+          nativeConversationHeadRef: null,
+          status: "active",
+          firstRunOrdinal: 1,
+          lastRunOrdinal: 1,
+          handoffIds: [],
+          forkedFrom: null,
+          createdAt,
+          updatedAt: createdAt,
+        },
+      ],
+    };
+    const plan = yield* planThreadDeletion({
+      command,
+      projection,
+      attachmentIds: [],
+      now: deletedAt,
+      idAllocator: yield* IdAllocator.IdAllocatorV2,
+    });
+    const deleted = plan.events.reduce(applyToProjection, projection);
+    const providerTurn = deleted.providerTurns[0]!;
+    assert.notEqual(providerTurn.status, "running");
+    assert.deepEqual(providerTurn.completedAt, deletedAt);
+    assert.equal(deleted.providerThreads[0]?.status, "idle");
+  }).pipe(Effect.provide(IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)))),
 );

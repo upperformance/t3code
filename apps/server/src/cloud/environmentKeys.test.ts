@@ -4,18 +4,19 @@ import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as PlatformError from "effect/PlatformError";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
-import { getOrCreateEnvironmentKeyPairFromSecretStore } from "./environmentKeys.ts";
+import {
+  EnvironmentSigningKey,
+  getOrCreateEnvironmentKeyPairFromSecretStore,
+  layer,
+} from "./environmentKeys.ts";
 
 const layerServerSecretStore = () =>
   ServerSecretStore.layer.pipe(
     Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-environment-keys-test-" })),
   );
-
-const unusedSecretStoreOperation = () => Effect.die("unused secret-store operation");
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
   "getOrCreateEnvironmentKeyPairFromSecretStore",
@@ -48,50 +49,13 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
           publicKey: "public",
         });
         assert.isTrue(Option.isSome(yield* secretStore.get("cloud-link-ed25519-key-pair")));
+
+        // Unparseable key material must fail signing, not the layer every server starts.
+        const signingKey = yield* EnvironmentSigningKey.pipe(Effect.provide(layer));
+        assert.strictEqual(signingKey.publicKey, "public");
+        const error = yield* Effect.flip(signingKey.sign({ typ: "test+jwt", payload: {} }));
+        assert.strictEqual(error._tag, "RelayJwtError");
       }).pipe(Effect.provide(layerServerSecretStore())),
-    );
-
-    it.effect("uses the persisted keypair when a concurrent creator wins", () =>
-      Effect.gen(function* () {
-        const winner = new TextEncoder().encode(
-          '{"privateKey":"winner-private","publicKey":"winner-public"}',
-        );
-        let createAttempted = false;
-        const secretStore = {
-          get: (name) =>
-            Effect.sync(() =>
-              name === "cloud-link-ed25519-key-pair" && createAttempted
-                ? Option.some(winner)
-                : Option.none(),
-            ),
-          set: unusedSecretStoreOperation,
-          create: () =>
-            Effect.sync(() => {
-              createAttempted = true;
-            }).pipe(
-              Effect.flatMap(() =>
-                Effect.fail(
-                  new ServerSecretStore.SecretStorePersistError({
-                    resource: "environment signing key pair",
-                    cause: PlatformError.systemError({
-                      _tag: "AlreadyExists",
-                      module: "FileSystem",
-                      method: "open",
-                      pathOrDescriptor: "cloud-link-ed25519-key-pair.bin",
-                    }),
-                  }),
-                ),
-              ),
-            ),
-          getOrCreateRandom: unusedSecretStoreOperation,
-          remove: unusedSecretStoreOperation,
-        } satisfies ServerSecretStore.ServerSecretStore["Service"];
-
-        assert.deepEqual(yield* getOrCreateEnvironmentKeyPairFromSecretStore(secretStore), {
-          privateKey: "winner-private",
-          publicKey: "winner-public",
-        });
-      }),
     );
   },
 );

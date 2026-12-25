@@ -1,4 +1,5 @@
-import { AuthFilesystemReadScope, EnvironmentId, type AuthSessionState } from "@t3tools/contracts";
+import { AuthFilesystemReadScope, type AuthSessionState } from "@t3tools/contracts/auth";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { beforeEach, expect, it, vi } from "vite-plus/test";
 
 const state = vi.hoisted(() => ({
@@ -7,6 +8,7 @@ const state = vi.hoisted(() => ({
   phase: "connected" as "connected" | "offline",
   sessionAtom: {},
   searchAtom: {},
+  searchRequests: vi.fn(),
 }));
 
 vi.mock("react", async (importOriginal) => ({
@@ -16,22 +18,33 @@ vi.mock("react", async (importOriginal) => ({
   useMemo: <A>(factory: () => A) => factory(),
   useState: <A>(value: A) => [value, vi.fn()],
 }));
+vi.mock("gt-react-native", async (importOriginal) => {
+  const gt = await importOriginal<typeof import("gt-react-native")>();
+  // The testing entry renders the English source with no provider and no React.
+  const sourceGT = await gt.getGT();
+  return { ...gt, useGT: () => sourceGT, useMessages: () => gt.mSource };
+});
 vi.mock("./session", () => ({
   environmentSession: { sessionStateAtom: () => state.sessionAtom },
 }));
 vi.mock("./presentation", () => ({
-  useEnvironmentPresentation: () => ({
+  useEnvironmentConnection: () => ({
     isReady: true,
-    presentation: { connection: { phase: state.phase, error: null } },
+    connection: { phase: state.phase, error: null },
   }),
 }));
 vi.mock("./pull-requests", () => ({ composerPullRequests: {} }));
 vi.mock("./projects", () => ({
-  projectEnvironment: { searchEntries: () => state.searchAtom },
+  projectEnvironment: {
+    searchEntries: (target: unknown) => {
+      state.searchRequests(target);
+      return state.searchAtom;
+    },
+  },
 }));
 vi.mock("./atom-registry", () => ({ appAtomRegistry: {} }));
 vi.mock("./orchestration", () => ({ orchestrationEnvironment: {} }));
-vi.mock("./threads", () => ({ useEnvironmentThread: vi.fn() }));
+vi.mock("./threads", () => ({}));
 vi.mock("./vcs", () => ({ vcsEnvironment: {} }));
 vi.mock("./query", () => ({
   useEnvironmentQuery: (atom: unknown) => ({
@@ -59,6 +72,7 @@ beforeEach(() => {
   state.session = null;
   state.sessionError = null;
   state.phase = "connected";
+  state.searchRequests.mockClear();
 });
 
 it("keeps a file search pending until its grant loads, then shows matches", () => {

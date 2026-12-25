@@ -5,6 +5,17 @@ const mocks = vi.hoisted(() => ({
   prepare: vi.fn<(id: number) => Promise<{ locale: string; mode: number }>>(),
   transcribe: vi.fn<(id: number, uri: string, locale: string, mode: number) => Promise<string>>(),
   cancel: vi.fn<(id: number) => Promise<void>>(),
+  LiveVoiceRecorder: class {
+    readonly uri = "file:///live.pcm";
+  },
+}));
+
+vi.mock("react-native", () => ({
+  Platform: {
+    get Version() {
+      return 31;
+    },
+  },
 }));
 
 vi.mock("expo", () => ({
@@ -38,9 +49,7 @@ it.each([false, true])(
 
 it.each([
   ["preparation", "storage", /disk|storage|space/i],
-  ["preparation", "quota", /quota|limit/i],
   ["transcription", "storage", /disk|storage|space/i],
-  ["transcription", "quota", /quota|limit/i],
 ] as const)("preserves an actionable %s error: %s", async (phase, code, expected) => {
   vi.resetAllMocks();
   resetVoiceInputGlobalsForTests();
@@ -58,10 +67,11 @@ it.each([
     selection: { start: 16, end: 16 },
     revision: 1,
   };
+  const prepareToRecordAsync = vi.fn(async () => {});
   const controller = new VoiceInputController({
     recorder: {
       uri: "file:///acceptance.m4a",
-      prepareToRecordAsync: async () => {},
+      prepareToRecordAsync,
       record: () => {},
       stop: async () => {},
     },
@@ -81,4 +91,5 @@ it.each([
   expect(commit).not.toHaveBeenCalled();
   expect(draft.text).toBe("Preserved draft.");
   expect(controller.currentState.error).toMatch(expected);
+  expect(prepareToRecordAsync).toHaveBeenCalledTimes(phase === "preparation" ? 0 : 1);
 });

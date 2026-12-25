@@ -1,9 +1,8 @@
-import {
-  isOrchestrationV2WorkActive,
-  type OrchestrationV2Command,
-  type OrchestrationV2DomainEvent,
-  type OrchestrationV2ThreadProjection,
-} from "@t3tools/contracts";
+import type {
+  OrchestrationV2Command,
+  OrchestrationV2DomainEvent,
+  OrchestrationV2ThreadProjection,
+} from "@t3tools/contracts/orchestrationV2";
 import type * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
@@ -15,12 +14,6 @@ export interface ThreadDeletionPlan {
   readonly effects: ReadonlyArray<PendingOrchestrationEffectV2>;
 }
 
-/** The only turn items a deletion settles: open native subagent rows. The rest of history stays unread. */
-export const DELETION_TURN_ITEMS = {
-  turnItemTypes: ["subagent"],
-  turnItemStatuses: ["pending", "running", "waiting"],
-} as const;
-
 export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")(function* (input: {
   readonly command: Extract<OrchestrationV2Command, { readonly type: "thread.delete" }>;
   readonly projection: Pick<
@@ -29,11 +22,11 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
     | "runs"
     | "attempts"
     | "nodes"
+    | "providerTurns"
     | "runtimeRequests"
     | "subagents"
     | "providerSessions"
     | "providerThreads"
-    | "turnItems"
   >;
   readonly attachmentIds: ReadonlyArray<string>;
   readonly now: DateTime.Utc;
@@ -125,70 +118,45 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
       payload: { ...node, status: "cancelled", completedAt: now },
     });
   }
-  // A native subagent that outlives its run (a cell's task) waits for a later turn to publish its
-  // end; a deleted thread has none, so its rows and roster settle as cancelled here and the
-  // provider is asked to stop the task when the session detaches (below).
-  const cancelledNodeIds = new Set(
-    events.flatMap((event) => (event.type === "node.updated" ? [event.payload.id] : [])),
+  const activeRunByAttemptId = new Map(
+    projection.attempts.flatMap((attempt) => {
+      const run = activeRunById.get(attempt.runId);
+      return run === undefined ? [] : [[attempt.id, run] as const];
+    }),
   );
-  for (const task of projection.subagents) {
-    if (task.origin !== "provider_native" || !isOrchestrationV2WorkActive(task.status)) continue;
-    yield* emitEvent({
-      type: "subagent.updated",
-      threadId: command.threadId,
-      ...(task.runId === null ? {} : { runId: task.runId }),
-      nodeId: task.id,
-      driver: task.driver,
-      providerInstanceId: task.providerInstanceId,
-      occurredAt: now,
-      payload: { ...task, status: "cancelled", completedAt: now, updatedAt: now },
-    });
-    const node = projection.nodes.find((candidate) => candidate.id === task.id);
+  for (const providerTurn of projection.providerTurns) {
+    const run =
+      providerTurn.runAttemptId === null
+        ? undefined
+        : activeRunByAttemptId.get(providerTurn.runAttemptId);
     if (
-      node === undefined ||
-      cancelledNodeIds.has(node.id) ||
-      !isOrchestrationV2WorkActive(node.status)
-    ) {
-      continue;
-    }
-    cancelledNodeIds.add(node.id);
-    yield* emitEvent({
-      type: "node.updated",
-      threadId: command.threadId,
-      ...(node.runId === null ? {} : { runId: node.runId }),
-      nodeId: node.id,
-      providerInstanceId: task.providerInstanceId,
-      occurredAt: now,
-      payload: { ...node, status: "cancelled", completedAt: now },
-    });
-  }
-  for (const item of projection.turnItems) {
-    if (
-      item.type !== "subagent" ||
-      item.origin !== "provider_native" ||
-      !isOrchestrationV2WorkActive(item.status)
+      run === undefined ||
+      (providerTurn.status !== "pending" && providerTurn.status !== "running")
     ) {
       continue;
     }
     yield* emitEvent({
-      type: "turn-item.updated",
+      type: "provider-turn.updated",
       threadId: command.threadId,
-      ...(item.runId === null ? {} : { runId: item.runId }),
-      ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
-      providerInstanceId: item.providerInstanceId,
+      runId: run.id,
+      nodeId: providerTurn.nodeId,
+      providerInstanceId: run.providerInstanceId,
       occurredAt: now,
-      payload: { ...item, status: "cancelled", completedAt: now, updatedAt: now },
+      payload: { ...providerTurn, status: "cancelled", completedAt: now },
     });
   }
   for (const providerThread of projection.providerThreads) {
-    if ((providerThread.pendingBackgroundTasks?.length ?? 0) === 0) continue;
+    // The records include delegated tasks' provider threads, which belong to their child threads.
+    if (providerThread.appThreadId !== command.threadId || providerThread.status !== "active") {
+      continue;
+    }
     yield* emitEvent({
       type: "provider-thread.updated",
       threadId: command.threadId,
       driver: providerThread.driver,
       providerInstanceId: providerThread.providerInstanceId,
       occurredAt: now,
-      payload: { ...providerThread, pendingBackgroundTasks: [], updatedAt: now },
+      payload: { ...providerThread, status: "idle", updatedAt: now },
     });
   }
   for (const request of projection.runtimeRequests.filter(
@@ -264,7 +232,8 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
   }
 
   for (const session of projection.providerSessions) {
-    if (session.status === "stopped" || session.status === "error") continue;
+    // An errored session can still own a reusable live runtime.
+    if (session.status === "stopped") continue;
     yield* emitEvent({
       type: "provider-session.detached",
       threadId: command.threadId,
@@ -286,8 +255,6 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
         providerSessionId: session.id,
         detail: "Thread deleted.",
         revokeMcpCredential: true,
-        // The provider's work for the thread (a cell's delegated tasks) is asked to stop before the detach.
-        cancelBackgroundWork: true,
       },
     });
   }
@@ -318,5 +285,11 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
       request: { type: "attachment.cleanup", attachmentIds },
     });
   }
+  effects.push({
+    id: `effect:${command.commandId}:thread-content.purge`,
+    commandId: command.commandId,
+    threadId: command.threadId,
+    request: { type: "thread-content.purge" },
+  });
   return { events, effects };
 });

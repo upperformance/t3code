@@ -1,18 +1,17 @@
-import type {
-  AuthBrowserSessionResult,
-  AuthClientMetadata,
-  AuthEnvironmentScope,
-  AuthGrantScope,
-  AuthPairingCredentialResult,
-  ServerAuthSessionMethod,
-  AuthSessionId,
-  AuthSessionState,
-} from "@t3tools/contracts";
-import { EnvironmentHttpCommonError, PRIMARY_LOCAL_ENVIRONMENT_ID } from "@t3tools/contracts";
-import type { EnvironmentHttpCommonError as EnvironmentHttpCommonErrorType } from "@t3tools/contracts";
+import {
+  markedTextEnglish,
+  type MarkedText,
+  thrownErrorMessage,
+} from "@t3tools/client-runtime/errors";
+import type { AuthBrowserSessionResult, AuthSessionState } from "@t3tools/contracts/auth";
+import {
+  EnvironmentHttpCommonError,
+  type EnvironmentHttpCommonError as EnvironmentHttpCommonErrorType,
+} from "@t3tools/contracts/environmentHttp";
+import { PRIMARY_LOCAL_ENVIRONMENT_ID } from "@t3tools/contracts/ipc";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { HttpClientError } from "effect/http";
+import * as HttpClientError from "effect/http/HttpClientError";
 
 import {
   getPairingTokenFromUrl,
@@ -20,7 +19,9 @@ import {
 } from "@t3tools/shared/remote";
 
 import { PrimaryEnvironmentHttpClient } from "./httpClient";
+import { readDesktopPrimaryBearerToken } from "./desktopAuth";
 import { runPrimaryHttp } from "../../lib/runtime";
+import { getMessages, msg } from "gt-react";
 
 const PrimaryEnvironmentRequestOperation = Schema.Literals([
   "fetch-session-state",
@@ -62,7 +63,13 @@ export class PrimaryEnvironmentRequestError extends Schema.TaggedError<PrimaryEn
   }
 
   override get message(): string {
-    return `Primary environment request failed during ${this.operation} (HTTP ${this.status}).`;
+    return markedTextEnglish(this.i18nMessage);
+  }
+
+  get i18nMessage(): MarkedText {
+    return [
+      msg`Primary environment request failed during ${{ operation: this.operation }} (HTTP ${{ status: this.status }}).`,
+    ];
   }
 }
 
@@ -76,7 +83,11 @@ export class PrimaryEnvironmentPairingCredentialRejectedError extends Schema.Tag
   },
 ) {
   override get message(): string {
-    return "Invalid pairing token. Check the token and try again.";
+    return markedTextEnglish(this.i18nMessage);
+  }
+
+  get i18nMessage(): MarkedText {
+    return [msg("Invalid pairing token. Check the token and try again.")];
   }
 }
 
@@ -88,7 +99,11 @@ export class PrimaryEnvironmentAuthSessionTimeoutError extends Schema.TaggedErro
   },
 ) {
   override get message(): string {
-    return "Timed out waiting for authenticated session after bootstrap.";
+    return markedTextEnglish(this.i18nMessage);
+  }
+
+  get i18nMessage(): MarkedText {
+    return [msg("Timed out waiting for authenticated session after bootstrap.")];
   }
 }
 
@@ -99,33 +114,15 @@ export class PrimaryEnvironmentPairingCredentialRequiredError extends Schema.Tag
   },
 ) {
   override get message(): string {
-    return "Enter a pairing token to continue.";
+    return markedTextEnglish(this.i18nMessage);
+  }
+
+  get i18nMessage(): MarkedText {
+    return [msg("Enter a pairing token to continue.")];
   }
 }
 
 const isEnvironmentHttpCommonError = Schema.is(EnvironmentHttpCommonError);
-
-export interface ServerPairingLinkRecord {
-  readonly id: string;
-  readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
-  readonly subject: string;
-  readonly label?: string;
-  readonly createdAt: string;
-  readonly expiresAt: string;
-}
-
-export interface ServerClientSessionRecord {
-  readonly sessionId: AuthSessionId;
-  readonly subject: string;
-  readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
-  readonly method: ServerAuthSessionMethod;
-  readonly client: AuthClientMetadata;
-  readonly issuedAt: string;
-  readonly expiresAt: string;
-  readonly lastConnectedAt: string | null;
-  readonly connected: boolean;
-  readonly current: boolean;
-}
 
 type ServerAuthGateState =
   | { status: "authenticated" }
@@ -151,7 +148,7 @@ export function stripPairingTokenFromUrl() {
   if (next.toString() === url.toString()) {
     return;
   }
-  window.history.replaceState({}, document.title, next.toString());
+  window.history.replaceState(window.history.state, document.title, next.toString());
 }
 
 export function takePairingTokenFromUrl(): string | null {
@@ -172,14 +169,31 @@ function getDesktopBootstrapCredential(): string | null {
     : null;
 }
 
+/** Asks once. Another device can revoke the desktop app's session; then the app signs in again. */
+export const requestSessionStateEffect = Effect.gen(function* () {
+  const client = yield* PrimaryEnvironmentHttpClient;
+  const request = client.auth.session({ headers: {} });
+  // Read first, so a token another caller has since replaced is not dropped too. The requests
+  // read it themselves and report why it can't be loaded.
+  const token = yield* Effect.promise(() => readDesktopPrimaryBearerToken().catch(() => null));
+  const session = yield* request;
+  if (session.authenticated || !token) return session;
+  yield* Effect.promise(
+    () =>
+      window.desktopBridge?.getLocalEnvironmentBearerToken(token).catch(() => null) ??
+      Promise.resolve(null),
+  );
+  return yield* request;
+});
+
+async function requestSessionState(): Promise<AuthSessionState> {
+  return runPrimaryHttp(requestSessionStateEffect);
+}
+
 export async function fetchSessionState(): Promise<AuthSessionState> {
   return retryTransientBootstrap(async () => {
     try {
-      return await runPrimaryHttp(
-        PrimaryEnvironmentHttpClient.pipe(
-          Effect.flatMap((client) => client.auth.session({ headers: {} })),
-        ),
-      );
+      return await requestSessionState();
     } catch (error) {
       throw PrimaryEnvironmentRequestError.fromCause({
         operation: "fetch-session-state",
@@ -206,6 +220,7 @@ function readEnvironmentHttpErrorStatus(error: EnvironmentHttpCommonErrorType): 
       return 401;
     case "EnvironmentScopeRequiredError":
     case "EnvironmentOperationForbiddenError":
+    case "EnvironmentConnectApprovalPendingError":
       return 403;
     case "EnvironmentResourceNotFoundError":
       return 404;
@@ -293,7 +308,7 @@ function waitForBootstrapRetry(delayMs: number): Promise<void> {
 
 function isTransientBootstrapError(error: unknown): boolean {
   if (isPrimaryEnvironmentRequestError(error)) {
-    return TRANSIENT_BOOTSTRAP_STATUS_CODES.has(error.status);
+    return TRANSIENT_BOOTSTRAP_STATUS_CODES.has(error.status) || isTransportError(error.cause);
   }
 
   if (error instanceof TypeError) {
@@ -301,6 +316,10 @@ function isTransientBootstrapError(error: unknown): boolean {
   }
 
   return error instanceof DOMException && error.name === "AbortError";
+}
+
+function isTransportError(error: unknown): boolean {
+  return HttpClientError.isHttpClientError(error) && error.reason._tag === "TransportError";
 }
 
 async function bootstrapServerAuth(urlCredential: string | null): Promise<ServerAuthGateState> {
@@ -322,10 +341,11 @@ async function bootstrapServerAuth(urlCredential: string | null): Promise<Server
     await waitForAuthenticatedSessionAfterBootstrap();
     return { status: "authenticated" };
   } catch (error) {
+    const m = await getMessages();
     return {
       status: "requires-auth",
       auth: currentSession.auth,
-      errorMessage: error instanceof Error ? error.message : "Authentication failed.",
+      errorMessage: thrownErrorMessage(error, m) ?? m(msg("Authentication failed.")),
     };
   }
 }
@@ -345,83 +365,6 @@ export async function submitServerAuthCredential(credential: string): Promise<vo
   bootstrapPromise = null;
   explicitPairingRequested = false;
   stripPairingTokenFromUrl();
-}
-
-export async function createServerPairingCredential(input?: {
-  readonly label?: string;
-  readonly scopes?: ReadonlyArray<AuthGrantScope>;
-}): Promise<AuthPairingCredentialResult> {
-  const trimmedLabel = input?.label?.trim();
-  try {
-    return await runPrimaryHttp(
-      PrimaryEnvironmentHttpClient.pipe(
-        Effect.flatMap((client) =>
-          client.auth.pairingCredential({
-            headers: {},
-            payload: {
-              ...(trimmedLabel ? { label: trimmedLabel } : {}),
-              ...(input?.scopes ? { scopes: input.scopes } : {}),
-            },
-          }),
-        ),
-      ),
-    );
-  } catch (error) {
-    throw PrimaryEnvironmentRequestError.fromCause({
-      operation: "create-pairing-credential",
-      cause: error,
-    });
-  }
-}
-
-export async function revokeServerPairingLink(id: string): Promise<void> {
-  try {
-    await runPrimaryHttp(
-      PrimaryEnvironmentHttpClient.pipe(
-        Effect.flatMap((client) => client.auth.revokePairingLink({ headers: {}, payload: { id } })),
-      ),
-    );
-  } catch (error) {
-    throw PrimaryEnvironmentRequestError.fromCause({
-      operation: "revoke-pairing-link",
-      pairingLinkId: id,
-      cause: error,
-    });
-  }
-}
-
-export async function revokeServerClientSession(sessionId: AuthSessionId): Promise<void> {
-  try {
-    await runPrimaryHttp(
-      PrimaryEnvironmentHttpClient.pipe(
-        Effect.flatMap((client) =>
-          client.auth.revokeClient({ headers: {}, payload: { sessionId } }),
-        ),
-      ),
-    );
-  } catch (error) {
-    throw PrimaryEnvironmentRequestError.fromCause({
-      operation: "revoke-client-session",
-      sessionId,
-      cause: error,
-    });
-  }
-}
-
-export async function revokeOtherServerClientSessions(): Promise<number> {
-  try {
-    const result = await runPrimaryHttp(
-      PrimaryEnvironmentHttpClient.pipe(
-        Effect.flatMap((client) => client.auth.revokeOtherClients({ headers: {} })),
-      ),
-    );
-    return result.revokedCount;
-  } catch (error) {
-    throw PrimaryEnvironmentRequestError.fromCause({
-      operation: "revoke-other-client-sessions",
-      cause: error,
-    });
-  }
 }
 
 export async function resolveInitialServerAuthGateState(): Promise<ServerAuthGateState> {

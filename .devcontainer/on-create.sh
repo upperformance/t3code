@@ -3,6 +3,9 @@
 # (dependency install, Chromium) lives in update-content.sh.
 set -euo pipefail
 
+# Docker creates ~/.cache root-owned as the parent of the pnpm volume mount.
+sudo install -d -o "$(id -un)" -g "$(id -gn)" "$HOME/.cache" "$HOME/.cache/pnpm"
+
 # The Vite+ CLI is the repo task runner (vp i, vp run dev, vp test run).
 # Download to a file first: a curl failure inside $( ) would yield an empty
 # script and a false success. VP_NODE_MANAGER=no skips the installer's node
@@ -34,5 +37,5 @@ T3 Code devcontainer
   cp .env.example .env  optional: enable T3 Connect cloud features
                         (public identifiers, not secrets)
 
-Details: docs/internals/devcontainer.md
+Details: docs/operations/01_devcontainer.md
 EOF

@@ -2,10 +2,14 @@ import type {
   ModelCapabilities,
   ProviderOptionDescriptor,
   ProviderOptionSelection,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/model";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProviderModel } from "@t3tools/contracts/server";
 import {
   buildProviderOptionSelectionsFromDescriptors,
   getProviderOptionDescriptors,
+  withImplicitFastModeDefault,
 } from "@t3tools/shared/model";
 
 export function resolveProviderOptionDescriptors(input: {
@@ -17,8 +21,25 @@ export function resolveProviderOptionDescriptors(input: {
   }
   return getProviderOptionDescriptors({
     caps: input.capabilities,
-    selections: input.selections,
+    selections: withImplicitFastModeDefault(input.capabilities, input.selections),
   });
+}
+
+/** Spells out the Fast off the picker shows, or a provider such as Cursor applies its own default. */
+export function withImplicitFastModeSelection(
+  selection: ModelSelection,
+  providers: ReadonlyArray<{
+    readonly instanceId: ProviderInstanceId;
+    readonly models: ReadonlyArray<Pick<ServerProviderModel, "slug" | "capabilities">>;
+  }>,
+): ModelSelection {
+  const capabilities = providers
+    .find((provider) => provider.instanceId === selection.instanceId)
+    ?.models.find((model) => model.slug === selection.model)?.capabilities;
+  const options = capabilities
+    ? withImplicitFastModeDefault(capabilities, selection.options)
+    : selection.options;
+  return options === selection.options ? selection : { ...selection, options };
 }
 
 export function applyProviderOptionSelection(

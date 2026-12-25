@@ -2,7 +2,6 @@ import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import { providerSupportsCustomModels } from "./model.ts";
 import { ModelSelection } from "./modelSelection.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
 
@@ -34,20 +33,6 @@ it.effect("ModelSelection prefers explicit instanceId over legacy provider", () 
 );
 
 it.effect(
-  "ModelSelection decodes unknown driver kinds via legacy provider (rollback / fork invariant)",
-  () =>
-    Effect.gen(function* () {
-      const parsed = yield* decodeModelSelection({
-        provider: "ollama",
-        model: "llama3:70b",
-        options: [{ id: "temperature", value: "0.4" }],
-      });
-      assert.strictEqual(parsed.instanceId, ProviderInstanceId.make("ollama"));
-      assert.strictEqual(parsed.model, "llama3:70b");
-    }),
-);
-
-it.effect(
   "normalizes legacy object-shaped options on decode and re-encodes as a canonical array",
   () =>
     Effect.gen(function* () {
@@ -71,11 +56,3 @@ it.effect(
       assert.deepStrictEqual(encoded.options, decoded.options);
     }),
 );
-
-it("providerSupportsCustomModels is false only where the model is decided elsewhere", () => {
-  assert.isFalse(providerSupportsCustomModels("antigravity"));
-  assert.isFalse(providerSupportsCustomModels("cell"));
-  assert.isTrue(providerSupportsCustomModels("codex"));
-  assert.isTrue(providerSupportsCustomModels(undefined));
-  assert.isTrue(providerSupportsCustomModels(null));
-});

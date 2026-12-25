@@ -1,4 +1,7 @@
-import { isOrchestrationV2WorkActive, type OrchestrationV2Subagent } from "@t3tools/contracts";
+import {
+  isOrchestrationV2WorkActive,
+  type OrchestrationV2Subagent,
+} from "@t3tools/contracts/orchestrationV2";
 
 export function deriveSubagentElapsedMs(
   agent: {
@@ -32,6 +35,6 @@ export function formatDuration(durationMs: number): string {
   const parts: string[] = [];
   if (hours > 0) parts.push(`${hours}h`);
   if (minutes > 0) parts.push(`${minutes}m`);
-  if (seconds > 0) parts.push(`${seconds}s`);
+  if (seconds > 0 || minutes > 0) parts.push(`${seconds}s`);
   return parts.join(" ");
 }

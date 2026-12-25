@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { Platform, View } from "react-native";
 import { useResolveClassNames } from "uniwind";
 
@@ -9,16 +10,22 @@ import { RowPressable } from "./RowPressable";
 
 export function ListChoiceRow(props: {
   readonly label: string;
+  readonly leading?: ReactNode;
   readonly description?: string;
+  readonly meta?: ReactNode;
   readonly selected: boolean;
+  /** Several rows can be selected at once. */
+  readonly multiple?: boolean;
   readonly separated?: boolean;
   readonly disabled?: boolean;
+  /** Drawn as disabled while it can still be pressed. */
+  readonly dimmed?: boolean;
   readonly onPress: () => void;
 }) {
   const rippleStyle = useResolveClassNames("bg-subtle-strong");
   return (
     <RowPressable
-      accessibilityRole="radio"
+      accessibilityRole={props.multiple ? "checkbox" : "radio"}
       accessibilityLabel={props.label}
       accessibilityHint={props.description}
       accessibilityState={{ checked: props.selected, disabled: Boolean(props.disabled) }}
@@ -31,15 +38,17 @@ export function ListChoiceRow(props: {
     >
       <ListRowLayout
         label={props.label}
+        leading={props.leading}
         description={props.description}
-        disabled={props.disabled}
+        meta={props.meta}
+        disabled={props.disabled || props.dimmed}
         accessory={
           <View
             accessibilityElementsHidden
             importantForAccessibility="no-hide-descendants"
             className="size-6 items-center justify-center"
           >
-            {Platform.OS === "android" ? (
+            {Platform.OS === "android" && !props.multiple ? (
               <RadioIndicator selected={props.selected} />
             ) : props.selected ? (
               <SymbolView

@@ -1,10 +1,9 @@
+import type { SecretReference } from "@t3tools/contracts/secretReference";
+import { secretSettingsFields, type ServerSettings } from "@t3tools/contracts/settings";
 import {
   isSecretReference,
   secretReferencesInSettings,
-  secretSettingsFields,
-  type SecretReference,
-  type ServerSettings,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settingsSecretValue";
 import type * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as Effect from "effect/Effect";
 
@@ -74,7 +73,7 @@ const hostSettingsSchemas = new Map(
 );
 
 /** Every secret provider reference held in any host kind's credential fields. */
-export function collectSourceControlHostSecretReferences(
+function collectSourceControlHostSecretReferences(
   hosts: SourceControlHostsSettings,
 ): ReadonlyArray<SecretReference> {
   return [...hostSettingsSchemas].flatMap(([kind, schema]) =>
@@ -104,16 +103,27 @@ const collectUsageLimitSecretReferences = (
     isSecretReference(managementKey) ? [managementKey] : [],
   );
 
-const collectEasSecretReferences = (
-  hosts: ServerSettings["easDeviceHosts"],
+const collectDeviceHostSecretReferences = (
+  settings: Pick<ServerSettings, "easDeviceHosts" | "simlockDeviceHosts">,
 ): ReadonlyArray<SecretReference> =>
-  hosts.flatMap(({ accessToken }) => (isSecretReference(accessToken) ? [accessToken] : []));
+  [
+    ...settings.easDeviceHosts.map(({ accessToken }) => accessToken),
+    ...settings.simlockDeviceHosts.map(({ agentToken }) => agentToken),
+  ].filter(isSecretReference);
 
 /** Settings that cannot be read clear every cached secret, so a refresh never keeps a stale one. */
 export const invalidateSettingsSecrets = Effect.fn("SettingsSecrets.invalidate")(function* <E>(
   resolver: SecretResolver.SecretResolver["Service"],
   settings: Effect.Effect<
-    Pick<ServerSettings, "sourceControlHosts" | "usageLimitSources" | "easDeviceHosts">,
+    Pick<
+      ServerSettings,
+      | "sourceControlHosts"
+      | "usageLimitSources"
+      | "textGenerators"
+      | "easDeviceHosts"
+      | "simlockDeviceHosts"
+      | "cloudSpeechCredentials"
+    >,
     E
   >,
 ) {
@@ -121,7 +131,11 @@ export const invalidateSettingsSecrets = Effect.fn("SettingsSecrets.invalidate")
     Effect.map((current) => [
       ...collectSourceControlHostSecretReferences(current.sourceControlHosts),
       ...collectUsageLimitSecretReferences(current.usageLimitSources),
-      ...collectEasSecretReferences(current.easDeviceHosts),
+      ...Object.values(current.textGenerators).flatMap(({ apiKey }) =>
+        isSecretReference(apiKey) ? [apiKey] : [],
+      ),
+      ...collectDeviceHostSecretReferences(current),
+      ...Object.values(current.cloudSpeechCredentials).filter(isSecretReference),
     ]),
     Effect.orElseSucceed(() => undefined),
   );

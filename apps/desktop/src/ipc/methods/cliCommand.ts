@@ -1,4 +1,4 @@
-import { DesktopCliCommandStateSchema } from "@t3tools/contracts";
+import { DesktopCliCommandStateSchema } from "@t3tools/contracts/ipc";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -30,5 +30,14 @@ export const uninstallCliCommand = makeIpcMethod({
   result: DesktopCliCommandStateSchema,
   handler: Effect.fn("desktop.ipc.cliCommand.uninstall")(function* () {
     return yield* (yield* DesktopCliCommand.DesktopCliCommand).uninstall;
+  }),
+});
+
+export const addCliCommandToPath = makeIpcMethod({
+  channel: IpcChannels.CLI_COMMAND_ADD_TO_PATH_CHANNEL,
+  payload: Schema.Void,
+  result: DesktopCliCommandStateSchema,
+  handler: Effect.fn("desktop.ipc.cliCommand.addToPath")(function* () {
+    return yield* (yield* DesktopCliCommand.DesktopCliCommand).addToPath;
   }),
 });

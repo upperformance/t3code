@@ -1,11 +1,15 @@
 import * as NodeUtil from "node:util";
+import type {
+  SourceControlProviderAuth,
+  SourceControlProviderDiscoveryItem,
+  SourceControlProviderInfo,
+  SourceControlProviderKind,
+} from "@t3tools/contracts/sourceControl";
 import {
+  VcsProcessExitError,
   VcsProcessSpawnError,
-  type SourceControlProviderAuth,
-  type SourceControlProviderDiscoveryItem,
-  type SourceControlProviderInfo,
-  type SourceControlProviderKind,
-} from "@t3tools/contracts";
+  VcsProcessTimeoutError,
+} from "@t3tools/contracts/vcs";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import type * as Cause from "effect/Cause";
@@ -40,9 +44,16 @@ export type SourceControlCliDiscoverySpec = SourceControlDiscoverySpecBase & {
   readonly type: "cli";
   readonly executable: string;
   readonly versionArgs: ReadonlyArray<string>;
+  /** Another program shares the executable's name; one that rejects `versionArgs` is not this CLI. */
+  readonly rejectedVersionMeansMissing?: boolean;
   readonly authArgs: ReadonlyArray<string>;
-  /** Asked once when `authArgs` reports signed out; its answer counts only when it finds a sign-in. */
-  readonly authRetryArgs?: ReadonlyArray<string>;
+  /** Asked in order while the answer is signed out; one counts only when it finds a sign-in. */
+  readonly authRetryArgs?: (environment: NodeJS.ProcessEnv) => ReadonlyArray<ReadonlyArray<string>>;
+  /** Environment overrides for one auth or remote probe. */
+  readonly probeEnv?: (
+    args: ReadonlyArray<string>,
+    environment: NodeJS.ProcessEnv,
+  ) => Record<string, string>;
   readonly remoteRefinementArgs?: (
     context: SourceControlProvider.SourceControlProviderContext,
   ) => ReadonlyArray<string>;
@@ -57,6 +68,8 @@ export type SourceControlCliDiscoverySpec = SourceControlDiscoverySpecBase & {
 export type SourceControlApiDiscoverySpec = SourceControlDiscoverySpecBase & {
   readonly type: "api";
   readonly probeAuth: Effect.Effect<SourceControlProviderAuth, never>;
+  /** For a host whose server URL is a setting. Failure means unknown, as for a managed CLI. */
+  readonly refineUnknownRemote?: SourceControlManagedCliDiscoverySpec["refineUnknownRemote"];
 };
 
 export type SourceControlManagedCliDiscoverySpec = SourceControlDiscoverySpecBase & {
@@ -190,6 +203,18 @@ function isCliRemoteRefinementSpec(
   return spec.type === "cli" && spec.refineUnknownRemote !== undefined;
 }
 
+const isVcsProcessTimeoutError = Schema.is(VcsProcessTimeoutError);
+const isVcsProcessExitError = Schema.is(VcsProcessExitError);
+
+/** Checked before a probe spawns, so a CLI that is not installed records no failed process span. */
+export const isExecutableOnPath = Effect.fnUntraced(function* (executable: string) {
+  const resolveExecutable = yield* SpawnExecutableResolution;
+  const platform = yield* HostProcess.Platform;
+  const env = yield* HostProcess.Environment;
+  const path = yield* Effect.promise(async () => resolveExecutable(executable, platform, env));
+  return path !== undefined;
+});
+
 function probeCli(input: {
   readonly spec: SourceControlCliDiscoverySpec;
   readonly process: SourceControlHost.SourceControlHost["Service"]["process"];
@@ -222,18 +247,13 @@ function probeCli(input: {
       ),
       Effect.catch((cause) =>
         Effect.gen(function* () {
-          const installHint = yield* unavailableInstallHint(
-            input.spec.executable,
-            input.spec.installHint,
-            cause,
-          );
           return {
             kind: input.spec.kind,
             label: input.spec.label,
             executable: input.spec.executable,
             status: "missing" as const,
             version: Option.none<string>(),
-            installHint,
+            installHint: yield* failedProbeHint(input.spec, cause),
             detail: detailFromCause(cause),
           } satisfies DiscoveryProbeResult;
         }),
@@ -271,13 +291,14 @@ export function probeSourceControlProvider(input: {
   }
 
   const spec = input.spec;
-  const runAuth = (args: ReadonlyArray<string>) =>
+  const runAuth = (args: ReadonlyArray<string>, environment: NodeJS.ProcessEnv) =>
     input.process
       .run({
         operation: "source-control.discovery.auth",
         command: spec.executable,
         args,
         cwd: input.cwd,
+        ...(spec.probeEnv ? { env: spec.probeEnv(args, environment) } : {}),
         allowNonZeroExit: true,
         timeoutMs: probeTimeoutMs(spec),
         maxOutputBytes: 8_000,
@@ -289,42 +310,53 @@ export function probeSourceControlProvider(input: {
           Effect.succeed(unknownAuth(Option.getOrUndefined(detailFromCause(cause)))),
         ),
       );
-  const retryArgs = spec.authRetryArgs;
-  const auth =
-    retryArgs === undefined
-      ? runAuth(spec.authArgs)
-      : runAuth(spec.authArgs).pipe(
-          Effect.filterOrElse(
-            (result) => result.status !== "unauthenticated",
-            (signedOut) =>
-              runAuth(retryArgs).pipe(
-                Effect.map((retry) => (retry.status === "authenticated" ? retry : signedOut)),
-              ),
-          ),
-        );
+  const auth = Effect.gen(function* () {
+    const environment = yield* HostProcess.Environment;
+    const first = yield* runAuth(spec.authArgs, environment);
+    if (first.status !== "unauthenticated") return first;
+    for (const retryArgs of spec.authRetryArgs?.(environment) ?? []) {
+      const retry = yield* runAuth(retryArgs, environment);
+      if (retry.status === "authenticated") return retry;
+    }
+    return first;
+  });
 
-  // The auth check does not depend on the version output, so both spawn at once.
-  return Effect.all(
-    [
-      probeCli({
-        spec,
-        process: input.process,
-        cwd: input.cwd,
-      }),
-      auth,
-    ],
-    { concurrency: "unbounded" },
-  ).pipe(
-    Effect.map(
-      ([item, auth]) =>
-        ({
-          ...item,
-          auth:
-            item.status === "available"
-              ? auth
-              : unknownAuth("Hosting integration command was not found on the server PATH."),
-        }) satisfies SourceControlProviderDiscoveryItem,
-    ),
+  const missing = (item: DiscoveryProbeResult): SourceControlProviderDiscoveryItem => ({
+    ...item,
+    auth: unknownAuth(item.installHint),
+  });
+  // A CLI that is not installed is never spawned. Version and auth run together because a slow
+  // version command would otherwise hold the whole answer. A `gt` on PATH may be Graphite, so
+  // its auth waits until the version probe says which CLI it is.
+  return isExecutableOnPath(spec.executable).pipe(
+    Effect.flatMap((found): Effect.Effect<SourceControlProviderDiscoveryItem> => {
+      if (!found) {
+        return Effect.succeed(
+          missing({
+            kind: spec.kind,
+            label: spec.label,
+            executable: spec.executable,
+            status: "missing",
+            version: Option.none(),
+            installHint: spec.installHint,
+            detail: Option.none(),
+          }),
+        );
+      }
+      const version = probeCli({ spec, process: input.process, cwd: input.cwd });
+      if (spec.rejectedVersionMeansMissing === true) {
+        return Effect.flatMap(version, (item) =>
+          item.status === "available"
+            ? Effect.map(auth, (auth) => ({ ...item, auth }))
+            : Effect.succeed(missing(item)),
+        );
+      }
+      return Effect.all([version, auth], { concurrency: "unbounded" }).pipe(
+        Effect.map(([item, auth]) =>
+          item.status === "available" ? { ...item, auth } : missing(item),
+        ),
+      );
+    }),
   );
 }
 
@@ -344,7 +376,7 @@ export function isMissingExecutable(error: unknown): boolean {
 // Intel-only `gh` on Apple Silicon without Rosetta.
 const BAD_CPU_TYPE_ERRNO = -86;
 
-export const unavailableInstallHint = Effect.fn("discovery.unavailableInstallHint")(function* (
+const unavailableInstallHint = Effect.fn("discovery.unavailableInstallHint")(function* (
   executable: string,
   installHint: string,
   cause: unknown,
@@ -360,9 +392,42 @@ export const unavailableInstallHint = Effect.fn("discovery.unavailableInstallHin
     return installHint;
   }
   const resolveExecutable = yield* SpawnExecutableResolution;
-  const path = resolveExecutable(executable, platform, yield* HostProcess.Environment);
+  const env = yield* HostProcess.Environment;
+  const path = yield* Effect.promise(async () => resolveExecutable(executable, platform, env));
   const architecture = yield* HostProcess.Architecture;
   return `\`${path ?? executable}\` is built for another CPU architecture, so this ${architecture} machine cannot run it. Remove or replace it. ${installHint}`;
+});
+
+/** An installed CLI whose version probe failed needs a repair, not install advice. */
+function probeFailureHint(
+  probe: { readonly executable: string; readonly versionArgs: ReadonlyArray<string> },
+  cause: unknown,
+): string {
+  const command = `\`${[probe.executable, ...probe.versionArgs].join(" ")}\``;
+  const outcome = isVcsProcessTimeoutError(cause)
+    ? `timed out after ${cause.timeoutMs}ms`
+    : isVcsProcessExitError(cause)
+      ? `exited with status ${cause.exitCode}`
+      : "failed";
+  return `${command} ${outcome}. Check the \`${probe.executable}\` that the server's PATH resolves.`;
+}
+
+export const failedProbeHint = Effect.fn("discovery.failedProbeHint")(function* (
+  probe: {
+    readonly executable: string;
+    readonly versionArgs: ReadonlyArray<string>;
+    readonly rejectedVersionMeansMissing?: boolean;
+    readonly installHint: string;
+  },
+  cause: unknown,
+) {
+  const hint = yield* unavailableInstallHint(probe.executable, probe.installHint, cause);
+  // A wrong-CPU hint or an absent executable keeps its advice; other failures need repair.
+  return hint !== probe.installHint ||
+    isMissingExecutable(cause) ||
+    (probe.rejectedVersionMeansMissing === true && isVcsProcessExitError(cause))
+    ? hint
+    : probeFailureHint(probe, cause);
 });
 
 class UnknownRemoteUnanswered extends Schema.TaggedError<UnknownRemoteUnanswered>()(
@@ -385,28 +450,36 @@ function refineWithSpec(input: {
   if (spec.type === "managed-cli") {
     return spec.refineUnknownRemote({ cwd: input.cwd, context });
   }
+  if (spec.type === "api") {
+    return spec.refineUnknownRemote?.({ cwd: input.cwd, context }) ?? Effect.succeed(null);
+  }
   if (!isCliRemoteRefinementSpec(spec)) return Effect.succeed(null);
-  return input.process
-    .run({
-      operation: "source-control.discovery.refine-unknown-remote",
-      command: spec.executable,
-      args: spec.remoteRefinementArgs?.(context) ?? spec.authArgs,
-      cwd: input.cwd,
-      allowNonZeroExit: true,
-      timeoutMs: probeTimeoutMs(spec),
-      maxOutputBytes: 8_000,
-      appendTruncationMarker: true,
-    })
-    .pipe(
-      Effect.catchIf(isMissingExecutable, () => Effect.void),
-      Effect.flatMap((auth) => {
-        const provider =
-          auth === undefined ? null : spec.refineUnknownRemote({ cwd: input.cwd, context, auth });
-        return provider === undefined
-          ? Effect.fail(new UnknownRemoteUnanswered())
-          : Effect.succeed(provider);
+  const args = spec.remoteRefinementArgs?.(context) ?? spec.authArgs;
+  return Effect.service(HostProcess.Environment).pipe(
+    Effect.flatMap((environment) =>
+      input.process.run({
+        operation: "source-control.discovery.refine-unknown-remote",
+        command: spec.executable,
+        args,
+        cwd: input.cwd,
+        ...(spec.probeEnv ? { env: spec.probeEnv(args, environment) } : {}),
+        allowNonZeroExit: true,
+        timeoutMs: probeTimeoutMs(spec),
+        maxOutputBytes: 8_000,
+        appendTruncationMarker: true,
       }),
-    );
+    ),
+    Effect.catchIf(isMissingExecutable, () => Effect.void),
+    Effect.flatMap((auth) => {
+      const provider =
+        auth === undefined ? null : spec.refineUnknownRemote({ cwd: input.cwd, context, auth });
+      return provider === undefined
+        ? Effect.fail(new UnknownRemoteUnanswered())
+        : Effect.succeed(provider);
+    }),
+    Effect.when(isExecutableOnPath(spec.executable)),
+    Effect.map(Option.getOrNull),
+  );
 }
 
 export const refineUnknownRemoteProvider = Effect.fn("refineUnknownRemoteProvider")(
