@@ -1,19 +1,23 @@
-import { assert, describe, it } from "@effect/vitest";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient";
 import * as NodeWS from "@effect/platform-node/NodeWS";
+import { assert, describe, it } from "@effect/vitest";
 import {
   MessageId,
   NodeId,
   ProjectId,
-  ProviderInstanceId,
   ProviderSessionId,
+  ProviderTurnId,
   RunAttemptId,
   RunId,
   ThreadId,
-  type OrchestrationV2AppThread,
-  type OrchestrationV2ProviderThread,
-  type ProviderReplayEntry,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2ProviderThread,
+  ProviderReplayEntry,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -29,20 +33,22 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
-import { TestClock } from "effect/testing";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 
 import { CellSettings } from "../settings.ts";
 import {
   startFakeCellServer,
+  type FakeCellStep,
   type FakeCellServer,
   type FakeCellScript,
 } from "../testing/fakeCellServer.ts";
 import { makeReplayCellTransport } from "../testing/replayTransport.ts";
-import { makeCellAdapterV2, type CellAdapterV2Options } from "./adapter.ts";
+import { makeCellAdapter, type CellAdapterOptions } from "./adapter.ts";
 import { CELL_RUNTIME_MODE_MESSAGE } from "./errors.ts";
 import { CELL_PROVIDER, cellProjectName } from "./protocol.ts";
 import { checkCellProviderStatus } from "./status.ts";
@@ -51,12 +57,12 @@ import { CellTransportError, makeHttpCellTransport, type CellTransport } from ".
 const INSTANCE_ID = ProviderInstanceId.make("cell_test");
 const THREAD_ID = ThreadId.make("thread-cell-test");
 const SESSION_ID = ProviderSessionId.make("session-cell");
-const fullAccess = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+const fullAccess = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
   runtimeMode: "full-access",
   interactionMode: "default",
   cwd: null,
 });
-const supervised = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+const supervised = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
   ...fullAccess,
   runtimeMode: "approval-required",
 });
@@ -65,9 +71,16 @@ const decodeCellSettings = Schema.decodeUnknownSync(CellSettings);
 const settingsFor = (baseUrl: string, token = "secret-token", enabled = true) =>
   decodeCellSettings({ enabled, baseUrl, token });
 
+const adapterLayer = Layer.mergeAll(
+  IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)),
+  Layer.succeed(
+    ProviderEventLoggers.ProviderEventLoggers,
+    ProviderEventLoggers.NoOpProviderEventLoggers,
+  ),
+);
 // Provided around each whole test: the undici dispatcher lives in the layer's scope.
 const liveLayer = Layer.mergeAll(
-  IdAllocator.layer,
+  adapterLayer,
   NodeHttpClient.layerUndici,
   NodeWS.layerWebSocketConstructor,
 );
@@ -101,13 +114,13 @@ const fakeCell = (
 type Continuation = ProviderContinuationRequests.ProviderContinuationRequest;
 
 interface HarnessOptions {
-  readonly runtimePolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+  readonly runtimePolicy?: ProviderAdapter.ProviderAdapterRuntimePolicy;
   readonly modelSelection?: { readonly instanceId: ProviderInstanceId; readonly model: string };
   readonly providerSessionId?: ProviderSessionId;
   readonly resume?: OrchestrationV2ProviderThread;
-  /** The thread's open native subagent items, handed back with it on resume. */
-  readonly openNativeSubagentItems?: ReadonlyArray<ProviderAdapter.ProviderAdapterV2OpenNativeSubagentItem>;
-  readonly adapterOptions?: Partial<CellAdapterV2Options>;
+  /** The restart continuation T3 loads the resumed thread for. */
+  readonly restartContinuationRunId?: RunId;
+  readonly adapterOptions?: Partial<CellAdapterOptions>;
   /** Where the event collector runs; defaults to the session's scope. */
   readonly collectorScope?: Scope.Scope;
 }
@@ -115,20 +128,22 @@ interface HarnessOptions {
 const makeAdapter = (
   transport: CellTransport,
   baseUrl: string,
-  extra: Partial<CellAdapterV2Options> = {},
+  extra: Partial<CellAdapterOptions> = {},
 ) =>
   Effect.gen(function* () {
     const continuations = yield* Queue.unbounded<Continuation>();
-    const adapter = yield* makeCellAdapterV2({
+    const adapter = yield* makeCellAdapter({
       instanceId: INSTANCE_ID,
       settings: settingsFor(baseUrl),
       transport,
       requestTimeoutMs: 10_000,
-      continuationRequests: {
-        offer: (request) => Queue.offer(continuations, request).pipe(Effect.asVoid),
-      },
       ...extra,
-    });
+    }).pipe(
+      Effect.provideService(ProviderContinuationRequests.ProviderContinuationRequests, {
+        offer: (request) => Queue.offer(continuations, request).pipe(Effect.asVoid),
+        take: Effect.never,
+      }),
+    );
     return { adapter, continuations };
   });
 
@@ -144,8 +159,8 @@ const openHarness = Effect.fnUntraced(function* (
     modelSelection,
     runtimePolicy,
   });
-  const emitted = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
-  const allEvents: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+  const emitted = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
+  const allEvents: Array<ProviderAdapter.ProviderAdapterEvent> = [];
   const collectorScope = options.collectorScope ?? (yield* Effect.scope);
   const collector = yield* runtime.events.pipe(
     Stream.runForEach((event) =>
@@ -162,26 +177,26 @@ const openHarness = Effect.fnUntraced(function* (
         providerThread: options.resume,
         modelSelection,
         runtimePolicy,
-        ...(options.openNativeSubagentItems === undefined
+        ...(options.restartContinuationRunId === undefined
           ? {}
-          : { openNativeSubagentItems: options.openNativeSubagentItems }),
+          : { restartContinuationRunId: options.restartContinuationRunId }),
       })
     : yield* runtime.ensureThread({ threadId: THREAD_ID, modelSelection, runtimePolicy });
   const takeEvent = Effect.fnUntraced(function* <
-    T extends ProviderAdapter.ProviderAdapterV2Event["type"],
+    T extends ProviderAdapter.ProviderAdapterEvent["type"],
   >(
     type: T,
     predicate: (
-      event: Extract<ProviderAdapter.ProviderAdapterV2Event, { type: T }>,
+      event: Extract<ProviderAdapter.ProviderAdapterEvent, { type: T }>,
     ) => boolean = () => true,
   ) {
     while (true) {
       const event = yield* Queue.take(emitted);
       if (
         event.type === type &&
-        predicate(event as Extract<ProviderAdapter.ProviderAdapterV2Event, { type: T }>)
+        predicate(event as Extract<ProviderAdapter.ProviderAdapterEvent, { type: T }>)
       ) {
-        return event as Extract<ProviderAdapter.ProviderAdapterV2Event, { type: T }>;
+        return event as Extract<ProviderAdapter.ProviderAdapterEvent, { type: T }>;
       }
     }
   });
@@ -215,12 +230,12 @@ const turnInput = Effect.fnUntraced(function* (
     readonly createdBy: "user" | "agent";
     readonly creationSource: "web" | "provider" | "server";
     readonly messageId?: MessageId;
-    readonly runtimePolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+    readonly runtimePolicy?: ProviderAdapter.ProviderAdapterRuntimePolicy;
     readonly model?: string;
     /** The run T3's own restart continuation resumes, as the orchestrator names it. */
     readonly restartContinuationOfRunId?: RunId;
   } = { createdBy: "user", creationSource: "web" },
-): Effect.fn.Return<ProviderAdapter.ProviderAdapterV2TurnInput> {
+): Effect.fn.Return<ProviderAdapter.ProviderAdapterTurnInput> {
   const now = yield* DateTime.now;
   const runtimePolicy = origin.runtimePolicy ?? fullAccess;
   const modelSelection = { instanceId: INSTANCE_ID, model: origin.model ?? "default" };
@@ -288,19 +303,19 @@ const runContinuation = Effect.fnUntraced(function* (
 });
 
 /** The running turn's id was announced before the items the tests wait for. */
-const activeTurnId = (events: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>) => {
+const activeTurnId = (events: ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>) => {
   const turn = events.findLast((event) => event.type === "provider_turn.updated");
   if (turn?.type !== "provider_turn.updated") throw new Error("no provider turn was announced");
   return turn.providerTurn.id;
 };
 
-const itemsOfType = (events: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>, type: string) =>
+const itemsOfType = (events: ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>, type: string) =>
   events.flatMap((event) =>
     event.type === "turn_item.updated" && event.turnItem.type === type ? [event.turnItem] : [],
   );
 
 const assistantTexts = (
-  events: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>,
+  events: ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>,
   runOrdinal?: number,
 ) =>
   events.flatMap((event) =>
@@ -312,10 +327,10 @@ const assistantTexts = (
   );
 
 const failureOf = (
-  terminal: Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "turn.terminal" }>,
+  terminal: Extract<ProviderAdapter.ProviderAdapterEvent, { type: "turn.terminal" }>,
 ) => (terminal.status === "failed" ? terminal.failure : null);
 
-describe("CellAdapterV2 over the fake cell", () => {
+describe.concurrent("CellAdapter over the fake cell", () => {
   it.live("maps shell, patch, tool and assistant events to turn items", () =>
     Effect.gen(function* () {
       const fake = yield* fakeCell({
@@ -490,7 +505,7 @@ describe("CellAdapterV2 over the fake cell", () => {
       yield* Effect.promise(() => reconnected);
       const terminal = yield* harness.takeEvent("turn.terminal");
       // The cell's `done` was read back, so the turn ends the way the cell ended it.
-      assert.equal(terminal.status, "cancelled");
+      assert.equal(terminal.status, "interrupted");
       const shell = itemsOfType(harness.allEvents, "command_execution").at(-1);
       assert.equal(shell?.status, "completed");
     }).pipe(Effect.scoped, Effect.provide(liveLayer)),
@@ -645,7 +660,7 @@ describe("CellAdapterV2 over the fake cell", () => {
       yield* harness.runtime.startTurn(yield* turnInput(harness.providerThread, "Mine"));
       const terminal = yield* harness.takeEvent("turn.terminal");
       assert.equal(terminal.status, "failed");
-      assert.include(failureOf(terminal)?.message ?? "", "already running");
+      assert.include(failureOf(terminal)?.message ?? "", "is busy with a run");
       fake.cancelRun(project);
       yield* Effect.promise(() => fake.onceIdle(project));
       assert.lengthOf(itemsOfType(harness.allEvents, "assistant_message"), 0);
@@ -811,7 +826,7 @@ describe("CellAdapterV2 over the fake cell", () => {
   );
 
   it.live(
-    "closing the session cancels its turn, leaves its tasks to the next session and stops reconnecting",
+    "closing the session leaves its open turn and its tasks to T3 and stops reconnecting",
     () =>
       Effect.gen(function* () {
         const fake = yield* fakeCell({
@@ -844,14 +859,8 @@ describe("CellAdapterV2 over the fake cell", () => {
         yield* Scope.close(sessionScope, Exit.void);
         // The event queue shuts down with the session, which ends the collector.
         yield* Fiber.await(harness.collector);
-        const terminal = harness.allEvents.findLast((event) => event.type === "turn.terminal");
-        assert.isTrue(
-          terminal?.type === "turn.terminal",
-          `no terminal among ${harness.allEvents.map((event) => event.type).join(", ")}`,
-        );
-        if (terminal?.type !== "turn.terminal") return;
-        assert.equal(terminal.status, "cancelled");
-        assert.equal(terminal.threadDisposition, "broken");
+        // The run goes on in the cell, so nothing says that it ended.
+        assert.isFalse(harness.allEvents.some((event) => event.type === "turn.terminal"));
         // The child runs on in the cell: its rows and the roster are left as they are.
         const subagent = itemsOfType(harness.allEvents, "subagent").at(-1);
         assert.equal(subagent?.status, "running");
@@ -915,8 +924,13 @@ describe("CellAdapterV2 over the fake cell", () => {
 
         const later = yield* makeHarness(transport, fake.baseUrl, {
           providerSessionId: ProviderSessionId.make("session-cell-2"),
-          resume: handedBack.providerThread,
-          openNativeSubagentItems: [started],
+          resume: {
+            ...handedBack.providerThread,
+            // T3 stores each task with the run that showed it.
+            pendingBackgroundTasks: handedBack.providerThread.pendingBackgroundTasks?.map(
+              (task) => ({ ...task, runId: started.runId ?? undefined }),
+            ),
+          },
         });
         const request = yield* later.takeContinuation;
         const continuation = yield* runContinuation(later, request, 2);
@@ -940,7 +954,6 @@ describe("CellAdapterV2 over the fake cell", () => {
         );
         const item = itemsOfType(later.allEvents, "subagent").at(-1);
         assert.equal(item?.id, started.id);
-        assert.equal(item?.ordinal, started.ordinal);
         assert.equal(item?.status, "completed");
         const thread = later.allEvents.findLast(
           (event) => event.type === "provider_thread.updated",
@@ -1015,24 +1028,11 @@ describe("CellAdapterV2 over the fake cell", () => {
     },
   );
 
-  it.live("refuses every permission mode but Full access before and after the session opens", () =>
+  it.live("refuses every permission mode but Full access before a prompt is sent", () =>
     Effect.gen(function* () {
       const fake = yield* fakeCell();
       const transport = yield* liveTransport;
       const made = yield* makeAdapter(transport, fake.baseUrl);
-      const opened = yield* made.adapter
-        .openSession({
-          threadId: THREAD_ID,
-          providerSessionId: SESSION_ID,
-          modelSelection: defaultModel,
-          runtimePolicy: supervised,
-        })
-        .pipe(Effect.result);
-      assert.isTrue(opened._tag === "Failure");
-      if (opened._tag !== "Failure") return;
-      assert.equal(opened.failure._tag, "ProviderAdapterOpenSessionError");
-      assert.include(String(Reflect.get(opened.failure, "cause")), CELL_RUNTIME_MODE_MESSAGE);
-
       const harness = yield* openHarness(made);
       const ensured = yield* harness.runtime
         .ensureThread({
@@ -1137,7 +1137,7 @@ describe("CellAdapterV2 over the fake cell", () => {
     Effect.gen(function* () {
       const fake = yield* fakeCell();
       const transport = yield* liveTransport;
-      const adapter = yield* makeCellAdapterV2({
+      const adapter = yield* makeCellAdapter({
         instanceId: INSTANCE_ID,
         settings: settingsFor(fake.baseUrl, "secret-token", false),
         transport,
@@ -1265,7 +1265,7 @@ describe("CellAdapterV2 over the fake cell", () => {
           modelSelection: defaultModel,
           runtimePolicy: fullAccess,
         });
-        const emitted = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const emitted = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         yield* runtime.events.pipe(
           Stream.runForEach((event) => Queue.offer(emitted, event)),
           Effect.ignore,
@@ -1287,7 +1287,7 @@ describe("CellAdapterV2 over the fake cell", () => {
         const providerThread = yield* attach;
         assert.equal(providerThread.nativeThreadRef?.nativeId, project);
         yield* runtime.startTurn(yield* turnInput(providerThread, "Respond with exactly: LATER"));
-        let terminal: ProviderAdapter.ProviderAdapterV2Event | undefined;
+        let terminal: ProviderAdapter.ProviderAdapterEvent | undefined;
         while (terminal?.type !== "turn.terminal") terminal = yield* Queue.take(emitted);
         assert.equal(terminal.status, "completed", failureOf(terminal)?.message);
         assert.deepEqual(fake.prompts(project), ["Respond with exactly: LATER"]);
@@ -1363,19 +1363,13 @@ describe("CellAdapterV2 over the fake cell", () => {
         const terminal = yield* harness.takeEvent("turn.terminal");
         assert.equal(terminal.status, "completed", failureOf(terminal)?.message);
         assert.isTrue(yield* harness.runtime.hasPendingBackgroundWork!);
-        yield* harness.runtime.cancelBackgroundWork!({
-          threadId: ThreadId.make("another-thread"),
-          reason: "Thread deleted.",
-        });
+        yield* harness.runtime.cancelBackgroundWork!({ threadId: ThreadId.make("another-thread") });
         assert.deepEqual(
           fake.taskCancels(project),
           [],
           "another thread's deletion cancels nothing here",
         );
-        yield* harness.runtime.cancelBackgroundWork!({
-          threadId: THREAD_ID,
-          reason: "Thread deleted.",
-        });
+        yield* harness.runtime.cancelBackgroundWork!({ threadId: THREAD_ID });
         assert.deepEqual(fake.taskCancels(project), ["ab12"]);
         // The cell announces the cancellation like any task change; the row settles with it.
         const cancelled = yield* harness.takeEvent(
@@ -1384,10 +1378,7 @@ describe("CellAdapterV2 over the fake cell", () => {
         );
         assert.equal(cancelled.subagent.nativeTaskRef?.nativeId, "ab12");
         assert.isFalse(yield* harness.runtime.hasPendingBackgroundWork!);
-        yield* harness.runtime.cancelBackgroundWork!({
-          threadId: THREAD_ID,
-          reason: "Thread deleted.",
-        });
+        yield* harness.runtime.cancelBackgroundWork!({ threadId: THREAD_ID });
         assert.deepEqual(
           fake.taskCancels(project),
           ["ab12"],
@@ -1440,10 +1431,9 @@ describe("CellAdapterV2 over the fake cell", () => {
         );
         const terminal = yield* harness.takeEvent("turn.terminal");
         assert.equal(terminal.status, "completed", failureOf(terminal)?.message);
-        const hook = yield* harness.runtime.cancelBackgroundWork!({
-          threadId: THREAD_ID,
-          reason: "Thread deleted.",
-        }).pipe(Effect.forkChild);
+        const hook = yield* harness.runtime.cancelBackgroundWork!({ threadId: THREAD_ID }).pipe(
+          Effect.forkChild,
+        );
         const others = [yield* Queue.take(answered), yield* Queue.take(answered)];
         assert.deepEqual(others.toSorted(), ["cd34", "ef56"]);
         assert.isFalse(firstSettled, "the other cancels went out while the first was still out");
@@ -1454,9 +1444,65 @@ describe("CellAdapterV2 over the fake cell", () => {
         assert.isBelow((yield* Clock.currentTimeMillis) - startedAt, 5_000);
       }).pipe(Effect.scoped, Effect.provide(liveLayer)),
   );
+
+  it.live(
+    "Stop and a deletion leave the cell at rest, though each task they end wakes its agent",
+    () =>
+      Effect.gen(function* () {
+        const atRest = Effect.fnUntraced(function* (input: {
+          readonly rest: ReadonlyArray<FakeCellStep>;
+          readonly end: (
+            harness: Harness,
+          ) => Effect.Effect<void, ProviderAdapter.ProviderAdapterError>;
+        }) {
+          const fake = yield* fakeCell({
+            delegateDelayMs: 60_000,
+            script: () => [
+              ...["ab12", "cd34", "ef56"].map((taskId) => ({
+                type: "delegate" as const,
+                taskId,
+                title: `review ${taskId}`,
+                summary: "Done.",
+                wake: [],
+              })),
+              { type: "assistant", text: "STARTED" },
+              ...input.rest,
+            ],
+          });
+          const harness = yield* makeHarness(yield* liveTransport, fake.baseUrl);
+          yield* harness.runtime.startTurn(yield* turnInput(harness.providerThread, "Delegate."));
+          yield* harness.takeEvent(
+            "turn_item.updated",
+            ({ turnItem }) => turnItem.type === "assistant_message" && turnItem.text === "STARTED",
+          );
+          if (input.rest.length === 0) yield* harness.takeEvent("turn.terminal");
+          yield* input.end(harness);
+          const project = yield* cellProjectName("t3-", THREAD_ID);
+          assert.isTrue(fake.startForeignRun(project, "Another client", []), "nothing runs");
+          assert.isTrue(Option.isNone(yield* harness.pollContinuation), "no new turn");
+          assert.lengthOf(fake.taskCancels(project), 3);
+        });
+        const stop = ({ runtime, providerThread, allEvents }: Harness) =>
+          runtime.interruptTurn({
+            providerThread,
+            providerTurnId: activeTurnId(allEvents),
+            requestRuntimeRestart: true,
+          });
+        const remove = ({ runtime }: Harness) =>
+          runtime.cancelBackgroundWork!({ threadId: THREAD_ID });
+        const working: ReadonlyArray<FakeCellStep> = [
+          { type: "shell_until_cancel", command: "sleep 600" },
+        ];
+        yield* Effect.forEach(
+          [stop, remove].flatMap((end) => [working, []].map((rest) => ({ rest, end }))),
+          atRest,
+          { concurrency: "unbounded", discard: true },
+        );
+      }).pipe(Effect.scoped, Effect.provide(liveLayer)),
+  );
 });
 
-describe("CellAdapterV2 against a tenant with the login on", () => {
+describe.concurrent("CellAdapter against a tenant with the login on", () => {
   /** The live transport, counting the sockets the adapter opens. */
   const countingConnects = (transport: CellTransport) => {
     let connects = 0;
@@ -1470,7 +1516,7 @@ describe("CellAdapterV2 against a tenant with the login on", () => {
     };
     return { transport: counted, connects: () => connects };
   };
-  const lastSession = (events: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>) =>
+  const lastSession = (events: ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>) =>
     events.findLast((event) => event.type === "provider_session.updated");
   /** A turn after the refusal ends at once with it, posting nothing. */
   const refusedTurn = Effect.fnUntraced(function* (harness: Harness, ordinal: number) {
@@ -1691,7 +1737,7 @@ describe("CellAdapterV2 against a tenant with the login on", () => {
   );
 });
 
-describe("CellAdapterV2 against a tenant below cell protocol 3", () => {
+describe.concurrent("CellAdapter against a tenant below cell protocol 3", () => {
   /** Answers `GET state` as a tenant of the stated level would, and must never be asked for a socket. */
   const olderTenant = (state: Record<string, unknown>): CellTransport => ({
     request: () => Effect.succeed({ status: 200, body: JSON.stringify(state) }),
@@ -1753,11 +1799,11 @@ describe("CellAdapterV2 against a tenant below cell protocol 3", () => {
       assert.equal(Reflect.get(cause as object, "_tag"), "CellProtocolError");
       assert.include(String(cause), "cell protocol 2");
       assert.include(String(cause), "needs 3");
-    }).pipe(Effect.scoped, Effect.provide(IdAllocator.layer)),
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 });
 
-describe("CellAdapterV2 over a scripted socket", () => {
+describe.concurrent("CellAdapter over a scripted socket", () => {
   const ws = (event: Record<string, unknown>): ProviderReplayEntry => ({
     type: "emit_inbound",
     frame: { kind: "ws_event", event },
@@ -1806,7 +1852,6 @@ describe("CellAdapterV2 over a scripted socket", () => {
   ];
   const scripted = (scenario: string, entries: ReadonlyArray<ProviderReplayEntry>) =>
     makeReplayCellTransport({ scenario, entries });
-  const scriptedLayer = IdAllocator.layer;
 
   it.effect("buffers another run's events during the prompt and drops them on 409", () =>
     Effect.gen(function* () {
@@ -1822,10 +1867,10 @@ describe("CellAdapterV2 over a scripted socket", () => {
       const terminal = yield* harness.takeEvent("turn.terminal");
       assert.equal(terminal.status, "failed");
       assert.equal(failureOf(terminal)?.class, "provider_error");
-      assert.include(failureOf(terminal)?.message ?? "", "already running");
+      assert.include(failureOf(terminal)?.message ?? "", "is busy with a run");
       assert.lengthOf(itemsOfType(harness.allEvents, "assistant_message"), 0);
       controller.assertComplete();
-    }).pipe(Effect.scoped, Effect.provide(scriptedLayer)),
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.effect("queues every wake and lets each continuation adopt the one its message id names", () =>
@@ -1864,7 +1909,7 @@ describe("CellAdapterV2 over a scripted socket", () => {
       assert.deepEqual(assistantTexts(harness.allEvents, 2), ["WAKE_ONE"]);
       assert.isFalse(yield* harness.runtime.hasPendingBackgroundWork!);
       controller.assertComplete();
-    }).pipe(Effect.scoped, Effect.provide(scriptedLayer)),
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.effect("a cleared continuation drops its wake instead of pinning the session", () =>
@@ -1892,7 +1937,7 @@ describe("CellAdapterV2 over a scripted socket", () => {
       assert.equal(terminal.status, "completed");
       assert.lengthOf(itemsOfType(harness.allEvents, "assistant_message"), 0);
       controller.assertComplete();
-    }).pipe(Effect.scoped, Effect.provide(scriptedLayer)),
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.effect("a done that arrives with the cancel's response settles the turn as completed", () =>
@@ -1920,7 +1965,7 @@ describe("CellAdapterV2 over a scripted socket", () => {
       const terminal = yield* harness.takeEvent("turn.terminal");
       assert.equal(terminal.status, "completed");
       controller.assertComplete();
-    }).pipe(Effect.scoped, Effect.provide(scriptedLayer)),
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.effect(
@@ -1959,7 +2004,7 @@ describe("CellAdapterV2 over a scripted socket", () => {
         assert.equal(terminal.status, "completed", failureOf(terminal)?.message);
         assert.deepEqual(assistantTexts(harness.allEvents), ["RECOVERED"]);
         controller.assertComplete();
-      }).pipe(Effect.scoped, Effect.provide(scriptedLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.effect(
@@ -1988,7 +2033,7 @@ describe("CellAdapterV2 over a scripted socket", () => {
         assert.equal(failureOf(refused)?.class, "provider_error");
         assert.include(failureOf(refused)?.message ?? "", "The body did not arrive");
         controller.assertComplete();
-      }).pipe(Effect.scoped, Effect.provide(scriptedLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.effect("a lost prompt response against an idle cell fails the turn as never started", () =>
@@ -2007,7 +2052,7 @@ describe("CellAdapterV2 over a scripted socket", () => {
       assert.equal(failureOf(terminal)?.class, "transport_error");
       assert.include(failureOf(terminal)?.message ?? "", "never started");
       controller.assertComplete();
-    }).pipe(Effect.scoped, Effect.provide(scriptedLayer)),
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.effect(
@@ -2045,7 +2090,7 @@ describe("CellAdapterV2 over a scripted socket", () => {
         );
         assert.notInclude(failureOf(terminal)?.message ?? "", "REDACTED");
         controller.assertComplete();
-      }).pipe(Effect.scoped, Effect.provide(scriptedLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.effect("rejects attachments as a validation failure instead of dropping them", () =>
@@ -2072,7 +2117,7 @@ describe("CellAdapterV2 over a scripted socket", () => {
       assert.equal(terminal.status, "failed");
       assert.equal(failureOf(terminal)?.class, "validation_error");
       controller.assertComplete();
-    }).pipe(Effect.scoped, Effect.provide(scriptedLayer)),
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.effect("refuses a second request to another project in the same recording", () =>
@@ -2094,7 +2139,7 @@ describe("CellAdapterV2 over a scripted socket", () => {
       assert.isTrue(elsewhere._tag === "Failure");
       assert.throws(() => controller.assertComplete(), /mismatch/);
       assert.isDefined(harness);
-    }).pipe(Effect.scoped, Effect.provide(scriptedLayer)),
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   // Reconnects back off on the real clock, so these scenarios run live.
@@ -2121,7 +2166,7 @@ describe("CellAdapterV2 over a scripted socket", () => {
       // oxlint-disable-next-line t3code/no-real-time-wait-in-tests -- the scripted transport has no completion signal; the backoff runs on the live clock.
       yield* Effect.sleep("700 millis");
       controller.assertComplete();
-    }).pipe(Effect.scoped, Effect.provide(scriptedLayer)),
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live("reconciles the task roster from the snapshot after a reconnect", () =>
@@ -2146,7 +2191,7 @@ describe("CellAdapterV2 over a scripted socket", () => {
       );
       assert.isFalse(yield* harness.runtime.hasPendingBackgroundWork!);
       controller.assertComplete();
-    }).pipe(Effect.scoped, Effect.provide(scriptedLayer)),
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live(
@@ -2182,7 +2227,7 @@ describe("CellAdapterV2 over a scripted socket", () => {
         assert.equal(failureOf(terminal)?.class, "transport_error");
         assert.include(failureOf(terminal)?.message ?? "", "while T3 was disconnected");
         controller.assertComplete();
-      }).pipe(Effect.scoped, Effect.provide(scriptedLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live("a wake's missed events are read back from the event log on reconnect", () =>
@@ -2223,11 +2268,11 @@ describe("CellAdapterV2 over a scripted socket", () => {
       assert.equal(terminal.status, "completed", failureOf(terminal)?.message);
       assert.deepEqual(assistantTexts(harness.allEvents, 1), ["WAKE_DONE"]);
       controller.assertComplete();
-    }).pipe(Effect.scoped, Effect.provide(scriptedLayer)),
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 });
 
-describe("CellAdapterV2 reconnect backoff", () => {
+describe.concurrent("CellAdapter reconnect backoff", () => {
   /** Every connection sends the snapshots and closes at once, as a proxy that drops sockets would. */
   const flappingTransport = (connects: Array<number>): CellTransport => ({
     request: () =>
@@ -2285,7 +2330,7 @@ describe("CellAdapterV2 reconnect backoff", () => {
       yield* TestClock.adjust("1 millis");
       yield* settle;
       assert.deepEqual(connects, [1, 2, 3]);
-    }).pipe(Effect.scoped, Effect.provide(IdAllocator.layer)),
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.effect("a connection that stayed healthy makes the next drop reconnect at once", () =>
@@ -2334,11 +2379,11 @@ describe("CellAdapterV2 reconnect backoff", () => {
       yield* Deferred.succeed(gate, undefined);
       yield* settle;
       assert.deepEqual(connects, [1, 2], "a healthy connection's drop reconnects without delay");
-    }).pipe(Effect.scoped, Effect.provide(IdAllocator.layer)),
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 });
 
-describe("CellAdapterV2 over a hand-driven socket", () => {
+describe.concurrent("CellAdapter over a hand-driven socket", () => {
   interface DrivenCell {
     readonly transport: CellTransport;
     /** Delivers frames on the current connection, behind whatever was sent before. */
@@ -2574,13 +2619,12 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
     );
     return started;
   });
-  const subagentStatuses = (events: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>) =>
+  const subagentStatuses = (events: ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>) =>
     events.flatMap((event) =>
       event.type === "subagent.updated"
         ? [`${event.subagent.nativeTaskRef?.nativeId}:${event.subagent.status}`]
         : [],
     );
-  const drivenLayer = IdAllocator.layer;
 
   it.live(
     "a gateway's JSON error without the cell's refusal is a lost answer, owned by the opener already buffered",
@@ -2605,7 +2649,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         assert.equal(terminal.status, "completed", failureOf(terminal)?.message);
         assert.deepEqual(assistantTexts(harness.allEvents), ["BUFFERED"]);
         assert.deepEqual(cell.replayRequests, [], "the opener among the candidates needs no log");
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live(
@@ -2638,7 +2682,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         assert.equal(second.status, "failed");
         assert.equal(failureOf(second)?.class, "transport_error");
         assert.deepEqual(assistantTexts(harness.allEvents, 2), []);
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live(
@@ -2663,7 +2707,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         assert.equal(terminal.status, "completed", failureOf(terminal)?.message);
         assert.deepEqual(assistantTexts(harness.allEvents), ["MINE"]);
         assert.deepEqual(cell.replayRequests, ["/events?after=1&limit=1000"]);
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live(
@@ -2688,7 +2732,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         assert.equal(terminal.status, "failed");
         assert.equal(failureOf(terminal)?.class, "transport_error");
         assert.include(failureOf(terminal)?.message ?? "", "its result stayed in the cell");
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live("a reconnect before the run began hides nothing of it", () =>
@@ -2710,7 +2754,32 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
       const terminal = yield* harness.takeEvent("turn.terminal");
       assert.equal(terminal.status, "completed", failureOf(terminal)?.message);
       assert.deepEqual(assistantTexts(harness.allEvents), ["MINE"]);
-    }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
+  );
+
+  it.live("a snapshot taken before the named run began says nothing about it", () =>
+    Effect.gen(function* () {
+      const cell = yield* driven();
+      cell.opensWith(prelude());
+      const harness = yield* makeHarness(cell.transport, "https://cell.test");
+      const started = yield* startParked(harness, "Mine");
+      // The new connection's snapshot is still on its way when the 202 names the run.
+      cell.opensWith([]);
+      cell.replays([{ type: "fs", changes: [], seq: 4 }]);
+      yield* cell.close;
+      yield* awaitRequests(() => cell.connects(), 2);
+      yield* cell.answerPrompt(202, '{"runId":"A","seq":5}');
+      yield* Fiber.join(started);
+      yield* cell.send([
+        ...prelude({ seq: 4 }),
+        { type: "user", text: "Mine", runId: "A", seq: 5, origin: "user" },
+        { type: "assistant", text: "MINE", runId: "A", seq: 6 },
+        { type: "done", runId: "A", seq: 7 },
+      ]);
+      const terminal = yield* harness.takeEvent("turn.terminal");
+      assert.equal(terminal.status, "completed", failureOf(terminal)?.message);
+      assert.deepEqual(assistantTexts(harness.allEvents), ["MINE"]);
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live("a wake buffered behind the accepted run's done still becomes a continuation", () =>
@@ -2738,7 +2807,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
       const wake = yield* runContinuation(harness, request, 2);
       assert.equal(wake.status, "completed", failureOf(wake)?.message);
       assert.deepEqual(assistantTexts(harness.allEvents, 2), ["WAKE"]);
-    }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.effect(
@@ -2766,7 +2835,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         assert.equal(live.status, "completed", failureOf(live)?.message);
         assert.deepEqual(assistantTexts(harness.allEvents, 2), ["SECOND"]);
         assert.isFalse(yield* harness.runtime.hasPendingBackgroundWork!);
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.effect("a dispatched wake that a reset dropped fails its continuation and takes nothing", () =>
@@ -2797,7 +2866,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
       assert.equal(live.status, "completed", failureOf(live)?.message);
       assert.deepEqual(assistantTexts(harness.allEvents, 2), ["SECOND"]);
       assert.isFalse(yield* harness.runtime.hasPendingBackgroundWork!);
-    }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live(
@@ -2838,7 +2907,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         ]);
         assert.isFalse(yield* harness.runtime.hasPendingBackgroundWork!);
         assert.deepEqual(cell.replayRequests, ["/events?after=2&limit=1000"]);
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live(
@@ -2863,7 +2932,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         assert.equal(terminal.status, "completed", failureOf(terminal)?.message);
         assert.deepEqual(assistantTexts(harness.allEvents), ["MINE"]);
         assert.deepEqual(cell.replayRequests, []);
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live(
@@ -2888,7 +2957,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         assert.equal(terminal.status, "failed");
         assert.equal(failureOf(terminal)?.class, "transport_error");
         assert.deepEqual(assistantTexts(harness.allEvents), []);
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live(
@@ -2918,7 +2987,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         const wake = yield* runContinuation(harness, request, 2);
         assert.equal(wake.status, "completed", failureOf(wake)?.message);
         assert.deepEqual(assistantTexts(harness.allEvents, 2), ["WAKE"]);
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live(
@@ -2951,7 +3020,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         assert.deepEqual([...new Set(rows)], ["run-1:child:running"]);
         assert.isTrue(yield* harness.runtime.hasPendingBackgroundWork!);
         assert.deepEqual(cell.replayRequests, ["/events?after=1&limit=1000"]);
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.effect(
@@ -2977,7 +3046,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         yield* settle;
         assert.equal(cell.connects(), 3);
         yield* awaitMarker(harness);
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.effect(
@@ -3010,7 +3079,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         assert.equal(terminal.status, "completed", failureOf(terminal)?.message);
         assert.deepEqual(assistantTexts(harness.allEvents), ["EARLY"]);
         assert.deepEqual(cell.replayRequests, ["/events?after=1&limit=1000"]);
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live(
@@ -3041,7 +3110,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         const cleared = yield* runContinuation(harness, second, 2);
         assert.equal(cleared.status, "completed", failureOf(cleared)?.message);
         assert.deepEqual(assistantTexts(harness.allEvents, 2), []);
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live("a gap is read back a page at a time, each applied before the next is fetched", () =>
@@ -3072,7 +3141,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         "/events?after=1&limit=1000",
         "/events?after=3&limit=1000",
       ]);
-    }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live(
@@ -3112,7 +3181,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         assert.equal(failureOf(continuation)?.class, "transport_error");
         assert.include(failureOf(continuation)?.message ?? "", "while T3 was disconnected");
         assert.deepEqual(assistantTexts(harness.allEvents, 2), ["PARTIAL"]);
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live(
@@ -3159,7 +3228,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         assert.deepEqual(assistantTexts(harness.allEvents), []);
         assert.notEqual(cell.promptRequestIds[1], cell.promptRequestIds[0]);
         assert.deepEqual(cell.replayRequests, []);
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live(
@@ -3204,7 +3273,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         assert.equal(terminal.status, "completed", failureOf(terminal)?.message);
         assert.deepEqual(assistantTexts(harness.allEvents, 2), ["BY_STATE"]);
         assert.deepEqual(cell.replayRequests, []);
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live(
@@ -3263,7 +3332,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         const wake = yield* runContinuation(harness, request, 2);
         assert.equal(wake.status, "completed", failureOf(wake)?.message);
         assert.deepEqual(assistantTexts(harness.allEvents, 2), ["WAKE"]);
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live(
@@ -3302,7 +3371,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         ]);
         const terminal = yield* harness.takeEvent("turn.terminal");
         assert.equal(terminal.status, "interrupted");
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live(
@@ -3361,7 +3430,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         ]);
         const terminal = yield* harness.takeEvent("turn.terminal");
         assert.equal(terminal.status, "interrupted");
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live(
@@ -3403,7 +3472,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         assert.equal(wake.status, "completed", failureOf(wake)?.message);
         assert.deepEqual(assistantTexts(harness.allEvents, 2), ["WAKE"]);
         assert.deepEqual(cell.cancels, ["A"]);
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live(
@@ -3439,7 +3508,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         assert.equal(failureOf(continuation)?.class, "transport_error");
         assert.include(failureOf(continuation)?.message ?? "", "while T3 was disconnected");
         assert.deepEqual(assistantTexts(harness.allEvents, 1), ["BEFORE GAP", "AFTER GAP"]);
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live(
@@ -3490,7 +3559,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         assert.deepEqual(assistantTexts(harness.allEvents, 2), ["LATE"]);
         assert.lengthOf(itemsOfType(harness.allEvents, "system_notice"), 1);
         assert.equal(cell.connects(), 2);
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.effect(
@@ -3530,7 +3599,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
           "/events?after=2&limit=1000",
         ]);
         assert.equal(cell.connects(), 4);
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.effect(
@@ -3561,7 +3630,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         yield* TestClock.adjust("5 seconds");
         yield* settle;
         assert.equal(cell.connects(), 5, "the socket keeps reconnecting while the thread is idle");
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live(
@@ -3593,7 +3662,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         assert.equal(second.status, "completed", failureOf(second)?.message);
         assert.deepEqual(assistantTexts(harness.allEvents, 2), ["NEW"]);
         assert.deepEqual(cell.replayRequests, []);
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.effect(
@@ -3620,7 +3689,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         yield* settle;
         assert.equal(cell.connects(), 4);
         yield* awaitMarker(harness);
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
   it.live(
     "ownership is persisted before the output buffered while the prompt was unanswered, and a session restored from that head shows all of it",
@@ -3704,7 +3773,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         assert.equal(terminal.status, "completed", failureOf(terminal)?.message);
         assert.deepEqual(assistantTexts(resumed.allEvents, 2), ["ONE", "TWO"]);
         assert.deepEqual(later.promptRequestIds, [], "the continuation posts nothing");
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live(
@@ -3746,7 +3815,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         yield* cell.send([{ type: "done", runId: "A", seq: 5 }]);
         const terminal = yield* harness.takeEvent("turn.terminal");
         assert.equal(terminal.status, "completed", failureOf(terminal)?.message);
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   /** The thread as a session that owned run A up to number 2 left it, for a session to resume. */
@@ -3778,7 +3847,10 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
           resume: threadOwningRun(before.providerThread),
         });
         assert.deepEqual(cell.replayRequests, ["/events?after=2&limit=1000"]);
-        assert.isTrue(yield* harness.runtime.hasPendingBackgroundWork!);
+        assert.isFalse(
+          yield* harness.runtime.hasPendingBackgroundWork!,
+          "the run is over, so the session need not wait for the turn that reports it",
+        );
         yield* harness.runtime.startTurn(
           yield* turnInput(harness.providerThread, "Continue where you left off.", 2, {
             createdBy: "agent",
@@ -3804,7 +3876,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
           "weak",
           "the reset run is no longer what a later session would take back",
         );
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live(
@@ -3842,7 +3914,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         assert.deepEqual(assistantTexts(harness.allEvents, 3), []);
         assert.lengthOf(cell.promptRequestIds, 1, "only the typed message reaches the cell");
         assert.isFalse(yield* harness.runtime.hasPendingBackgroundWork!);
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
   it.live(
     "a connection that ends after its state and before its roster leaves the next connection to attach the thread",
@@ -3875,7 +3947,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
           [],
           "nothing before the first usable snapshot is read back",
         );
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live(
@@ -3920,7 +3992,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         );
         assert.equal(terminal.status, "completed", failureOf(terminal)?.message);
         assert.deepEqual(assistantTexts(harness.allEvents, 2), ["MISSED", "LATER"]);
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live("a task the cell reports as starting shows as running until it runs, then settles", () =>
@@ -3964,7 +4036,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
       assert.include(rosters, "child", "a starting task is pending background work");
       assert.equal(rosters.at(-1), "", "a completed task leaves the roster");
       assert.isFalse(yield* harness.runtime.hasPendingBackgroundWork!);
-    }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live(
@@ -4008,7 +4080,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         const second = yield* harness.takeEvent("turn.terminal", (event) => event.runOrdinal === 2);
         assert.equal(second.status, "completed", failureOf(second)?.message);
         assert.deepEqual(assistantTexts(harness.allEvents, 2), ["NEW"]);
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live("a 202 naming the run the cell was running at the snapshot keeps the turn", () =>
@@ -4026,7 +4098,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
       const terminal = yield* harness.takeEvent("turn.terminal");
       assert.equal(terminal.status, "completed", failureOf(terminal)?.message);
       assert.deepEqual(assistantTexts(harness.allEvents), ["REST"]);
-    }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   /**
@@ -4106,7 +4178,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
       assert.isTrue(Result.isSuccess(stop), "the turn ended; nothing is left to stop");
       assert.deepEqual(cell.cancels, ["A"]);
       yield* assertAccessLost(harness, cell, "cancel", 1);
-    }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live("a cancel refused 403 says why, a 503 leaves it unconfirmed, and the run goes on", () =>
@@ -4121,6 +4193,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
           .interruptTurn({
             providerThread: harness.providerThread,
             providerTurnId: activeTurnId(harness.allEvents),
+            requestRuntimeRestart: true,
           })
           .pipe(Effect.flip);
         if (status === 403) {
@@ -4141,8 +4214,15 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         yield* cell.send([{ type: "done", runId: "A", seq: 3 }]);
         const terminal = yield* harness.takeEvent("turn.terminal");
         assert.equal(terminal.status, "completed", `${status}: the session reads on`);
+        yield* cell.send([wakeOpening("B", 4)]);
+        if (status === 403) {
+          assert.include((yield* harness.takeContinuation).messageId, "B", "nothing was stopped");
+        } else {
+          yield* awaitRequests(() => cell.cancels.length, 2);
+          assert.equal(cell.cancels[1], "B", "the user stopped the agent, whatever came of it");
+        }
       }
-    }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live(
@@ -4171,7 +4251,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         const dispatched = yield* early.dispatchIfCurrent!(Effect.succeed("after the 401"));
         assert.isTrue(Option.isNone(dispatched), "a wake offered before the 401 is not dispatched");
         yield* assertAccessLost(harness, cell, "prompt", 1);
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live("every cell request answered 401 enters access loss once, by one rule", () =>
@@ -4216,10 +4296,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         yield* cell.send([marker(1)]);
         yield* awaitMarker(harness);
         yield* cell.answerCancel(401, refusedBody);
-        yield* harness.runtime.cancelBackgroundWork!({
-          threadId: THREAD_ID,
-          reason: "Thread deleted.",
-        });
+        yield* harness.runtime.cancelBackgroundWork!({ threadId: THREAD_ID });
         assert.deepEqual(cell.cancels, [undefined]);
         yield* assertAccessLost(harness, cell, "task cancel", 0);
       }
@@ -4253,7 +4330,7 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
         assert.equal(cell.requests.length, asked, "attach: a retried attach asks nothing");
         assert.equal(cell.connects(), 0, "attach: no socket");
       }
-    }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.live(
@@ -4343,6 +4420,424 @@ describe("CellAdapterV2 over a hand-driven socket", () => {
           );
           yield* assertAccessLost(harness, cell, "4401 after the run's done", 0, 1);
         }
-      }).pipe(Effect.scoped, Effect.provide(drivenLayer)),
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
+  );
+
+  /** The end of a run as the cell sends it after a cancel. */
+  const cancelledDone = (runId: string, seq: number) => ({
+    type: "done",
+    runId,
+    error: { code: "cancelled", message: "Cancelled." },
+    seq,
+  });
+  const wakeOpening = (runId: string, seq: number) => ({
+    type: "wake",
+    text: "[Delegated task marker done]",
+    runId,
+    seq,
+    origin: "wake",
+  });
+  /** The end of the task `marker` announced, once the cell was asked to cancel it. */
+  const cancelledMarker = (seq: number) => ({
+    type: "task",
+    task: { taskId: "marker", title: "Marker", status: "cancelled" },
+    seq,
+  });
+  const cancelRequests = (cell: DrivenCell) =>
+    cell.requests.filter((request) => request.endsWith("/cancel"));
+
+  it.live("Stop also ends the tasks the turn left running; a steer or a detach only the run", () =>
+    Effect.gen(function* () {
+      const cancelled = Effect.fnUntraced(function* (requestRuntimeRestart: boolean) {
+        const cell = yield* driven();
+        cell.opensWith(prelude());
+        const harness = yield* makeHarness(cell.transport, "https://cell.test");
+        yield* startAccepted(harness, cell);
+        const stop = yield* harness.runtime
+          .interruptTurn({
+            providerThread: harness.providerThread,
+            providerTurnId: activeTurnId(harness.allEvents),
+            ...(requestRuntimeRestart ? { requestRuntimeRestart } : {}),
+          })
+          .pipe(Effect.forkScoped);
+        yield* awaitRequests(() => cell.cancels.length, requestRuntimeRestart ? 2 : 1);
+        yield* cell.send([cancelledDone("A", 3)]);
+        yield* Fiber.join(stop);
+        assert.equal((yield* harness.takeEvent("turn.terminal")).status, "interrupted");
+        return cancelRequests(cell);
+      });
+      assert.deepEqual(yield* cancelled(false), ["POST /cancel"]);
+      assert.deepEqual(yield* cancelled(true), ["POST /cancel", "POST /tasks/marker/cancel"]);
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
+  );
+
+  it.live(
+    "Stop after the turn ended ends what it left running, or says the cell did not confirm",
+    () =>
+      Effect.gen(function* () {
+        const cell = yield* driven();
+        cell.opensWith(prelude());
+        const harness = yield* makeHarness(cell.transport, "https://cell.test", {
+          adapterOptions: { requestTimeoutMs: 300 },
+        });
+        yield* startAccepted(harness, cell);
+        const providerTurnId = activeTurnId(harness.allEvents);
+        yield* cell.send([{ type: "done", runId: "A", seq: 3 }, wakeOpening("B", 4)]);
+        assert.equal((yield* harness.takeEvent("turn.terminal")).status, "completed");
+        const offered = yield* harness.takeContinuation;
+        const { providerThread } = harness;
+        const stop = (input: { providerTurnId: ProviderTurnId; requestRuntimeRestart?: boolean }) =>
+          harness.runtime.interruptTurn({ providerThread, ...input });
+
+        yield* stop({ providerTurnId });
+        assert.deepEqual(
+          cancelRequests(cell),
+          [],
+          "without the user's Stop, an ended turn is done",
+        );
+        yield* cell.holdCancel;
+        const unconfirmed = yield* stop({ providerTurnId, requestRuntimeRestart: true }).pipe(
+          Effect.flip,
+        );
+        assert.equal(unconfirmed._tag, "ProviderAdapterInterruptTimeoutError");
+        yield* stop({ providerTurnId, requestRuntimeRestart: true });
+        assert.deepEqual(cancelRequests(cell).slice(2), [
+          "POST /tasks/marker/cancel",
+          "POST /cancel",
+        ]);
+        assert.equal(cell.cancels.at(-1), "B");
+        // The run it ended still has its turn, which shows how it went.
+        yield* cell.send([cancelledDone("B", 5)]);
+        assert.equal((yield* runContinuation(harness, offered, 2)).status, "interrupted");
+
+        const unknown = ProviderTurnId.make("provider-turn:unknown");
+        const refused = yield* stop({ providerTurnId: unknown }).pipe(Effect.flip);
+        assert.equal(refused._tag, "ProviderAdapterInterruptError");
+        assert.include(String(Reflect.get(refused, "cause")), "is not active");
+        // T3 stops a turn an earlier session abandoned before it starts the next one.
+        yield* stop({ providerTurnId: unknown, requestRuntimeRestart: true });
+      }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
+  );
+
+  it.live("a run the cell starts after Stop is ended unseen, until somebody prompts it again", () =>
+    Effect.gen(function* () {
+      const cell = yield* driven();
+      cell.opensWith(prelude());
+      const harness = yield* makeHarness(cell.transport, "https://cell.test", {
+        adapterOptions: { requestTimeoutMs: 300 },
+      });
+      const { runtime, providerThread } = harness;
+      yield* startAccepted(harness, cell);
+      const providerTurnId = activeTurnId(harness.allEvents);
+      const stop = runtime.interruptTurn({
+        providerThread,
+        providerTurnId,
+        requestRuntimeRestart: true,
+      });
+
+      // The run's end, and a run that reports an earlier task, come before the cancel is answered.
+      cell.parksCancels();
+      const stopping = yield* stop.pipe(Effect.forkScoped);
+      yield* awaitRequests(() => cell.cancels.length, 1);
+      yield* cell.send([cancelledDone("A", 3), wakeOpening("B", 4)]);
+      assert.equal((yield* harness.takeEvent("turn.terminal")).status, "interrupted");
+      yield* awaitRequests(() => cell.cancels.length, 2);
+      // The task's own report is in the log before its cancel is answered, and late on the socket.
+      cell.states({ seq: 7, running: true, runId: "C" });
+      cell.replays(wholeLog([cancelledDone("B", 5), cancelledMarker(6), wakeOpening("C", 7)]));
+      yield* cell.answerCancel(204);
+      yield* cell.answerCancel(204);
+      yield* awaitRequests(() => cell.cancels.length, 3);
+      yield* cell.answerCancel(204);
+      yield* awaitRequests(() => cell.cancels.length, 4);
+      // The cell does not confirm the last one, asked twice, so neither does Stop.
+      yield* cell.answerCancel(503);
+      yield* cell.answerCancel(503);
+      const unconfirmed = yield* Fiber.join(stopping).pipe(Effect.flip);
+      assert.equal(unconfirmed._tag, "ProviderAdapterInterruptTimeoutError");
+      assert.deepEqual(cell.cancels, ["A", "B", undefined, "C", "C"]);
+      // It ended without a word, as the cell's state says when Stop is pressed again.
+      cell.states({ seq: 7, running: false, runId: null });
+      yield* stop;
+      assert.lengthOf(cell.cancels, 5);
+      assert.isTrue(Option.isNone(yield* harness.pollContinuation), "no new turn");
+
+      // T3's next prompt, and one from another client after another Stop.
+      yield* cell.answerPrompt(202, '{"runId":"D","seq":8}');
+      yield* runtime.startTurn(yield* turnInput(providerThread, "Again", 2));
+      yield* cell.send([{ type: "done", runId: "D", seq: 9 }, wakeOpening("E", 10)]);
+      const offered = yield* harness.takeContinuation;
+      assert.include(offered.messageId, "E");
+      assert.isUndefined(offered.notification, "it does not name the task the user stopped");
+      yield* cell.send([{ type: "done", runId: "E", seq: 11 }]);
+      assert.equal((yield* runContinuation(harness, offered, 3)).status, "completed");
+      yield* stop;
+      yield* cell.send([
+        { type: "user", text: "Elsewhere", runId: "F", seq: 12, origin: "user" },
+        { type: "done", runId: "F", seq: 13 },
+        wakeOpening("G", 14),
+      ]);
+      assert.include((yield* harness.takeContinuation).messageId, "G");
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
+  );
+
+  it.live("stops one delegated task, and says when the cell did not confirm it", () =>
+    Effect.gen(function* () {
+      const cell = yield* driven();
+      cell.opensWith(prelude());
+      const harness = yield* makeHarness(cell.transport, "https://cell.test");
+      yield* startAccepted(harness, cell);
+      const stop = (nativeTaskId: string) =>
+        harness.runtime.stopSubagent!({ providerThread: harness.providerThread, nativeTaskId });
+      yield* stop("another");
+      assert.deepEqual(cancelRequests(cell), []);
+      yield* cell.answerCancel(503);
+      const refused = yield* stop("marker").pipe(Effect.flip);
+      assert.equal(refused._tag, "ProviderAdapterProtocolError");
+      yield* stop("marker");
+      assert.deepEqual(cancelRequests(cell), [
+        "POST /tasks/marker/cancel",
+        "POST /tasks/marker/cancel",
+      ]);
+      yield* cell.send([cancelledMarker(3)]);
+      yield* harness.takeEvent(
+        "subagent.updated",
+        (event) => event.subagent.status === "cancelled",
+      );
+      yield* stop("marker");
+      assert.lengthOf(cancelRequests(cell), 2, "an ended task is not cancelled again");
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
+  );
+
+  it.live("ends the run of a session T3 closed, without waiting for an end nothing reads", () =>
+    Effect.gen(function* () {
+      const cell = yield* driven();
+      cell.opensWith(prelude());
+      const made = yield* makeAdapter(cell.transport, "https://cell.test");
+      const sessionScope = yield* Scope.make();
+      const harness = yield* openHarness(made, { collectorScope: yield* Effect.scope }).pipe(
+        Scope.provide(sessionScope),
+      );
+      yield* startAccepted(harness, cell);
+      yield* Scope.close(sessionScope, Exit.void);
+      cell.states({ seq: 5, running: true, runId: "B" });
+      cell.replays([cancelledDone("A", 3), cancelledMarker(4), wakeOpening("B", 5)]);
+      yield* harness.runtime.interruptTurn({
+        providerThread: harness.providerThread,
+        providerTurnId: activeTurnId(harness.allEvents),
+        requestRuntimeRestart: true,
+      });
+      assert.deepEqual(cell.cancels, ["A", undefined, "B"], "the run, its task, the task's report");
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
+  );
+
+  it.live("a queued continuation the user cancels ends its run in the cell", () =>
+    Effect.gen(function* () {
+      const cell = yield* driven();
+      cell.opensWith(prelude());
+      const harness = yield* makeHarness(cell.transport, "https://cell.test");
+      yield* cell.send([wakeOpening("B", 1)]);
+      const cancelled = yield* harness.takeContinuation;
+      yield* cancelled.onRunEndedWithoutStarting!();
+      assert.deepEqual(cell.cancels, ["B"]);
+      assert.isFalse(yield* harness.runtime.hasPendingBackgroundWork!);
+      yield* cell.send([cancelledDone("B", 2), wakeOpening("C", 3)]);
+      const taken = yield* harness.takeContinuation;
+      const running = yield* runContinuation(harness, taken, 1).pipe(Effect.forkScoped);
+      yield* harness.takeEvent("provider_turn.updated");
+      yield* taken.onRunEndedWithoutStarting!();
+      assert.deepEqual(cell.cancels, ["B"], "a run its turn took is not cancelled");
+      yield* cell.send([{ type: "done", runId: "C", seq: 4 }]);
+      assert.equal((yield* Fiber.join(running)).status, "completed");
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
+  );
+
+  it.live("Stop before a restart continuation took the run back ends that run in the cell", () =>
+    Effect.gen(function* () {
+      const earlier = yield* driven();
+      earlier.opensWith(prelude());
+      const before = yield* makeHarness(earlier.transport, "https://cell.test");
+      const cell = yield* driven();
+      cell.states({ seq: 3, running: true, runId: "A" });
+      cell.opensWith(prelude({ seq: 3, running: true, runId: "A" }));
+      cell.replays([{ type: "assistant", text: "WHILE_DOWN", runId: "A", seq: 3 }]);
+      const harness = yield* makeHarness(cell.transport, "https://cell.test", {
+        providerSessionId: ProviderSessionId.make("session-cell-2"),
+        resume: threadOwningRun(before.providerThread),
+        restartContinuationRunId: RunId.make("run-2"),
+      });
+      const { runtime, providerThread } = harness;
+      const end = (runId: string) =>
+        runtime.endRestartLoad!({ providerThread, runId: RunId.make(runId) });
+      yield* end("run-9");
+      yield* runtime.retryRestartLoad!({
+        providerThread,
+        runId: RunId.make("run-2"),
+        retryRunId: RunId.make("run-3"),
+      });
+      yield* end("run-2");
+      assert.deepEqual(cell.cancels, [], "a load for another run is left alone");
+      yield* end("run-3");
+      assert.deepEqual(cell.cancels, ["A"]);
+      yield* cell.send([cancelledDone("A", 4)]);
+      // The next message goes through, and a continuation shows how the stopped run ended.
+      yield* cell.answerPrompt(202, '{"runId":"B","seq":5}');
+      yield* runtime.startTurn(yield* turnInput(providerThread, "Again", 4));
+      const offered = yield* harness.takeContinuation;
+      yield* cell.send([
+        { type: "user", text: "Again", runId: "B", seq: 5, origin: "user" },
+        { type: "done", runId: "B", seq: 6 },
+      ]);
+      assert.equal((yield* harness.takeEvent("turn.terminal")).status, "completed");
+      assert.equal((yield* runContinuation(harness, offered, 5)).status, "interrupted");
+      assert.deepEqual(assistantTexts(harness.allEvents, 5), ["WHILE_DOWN"]);
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
+  );
+
+  it.live("a task that ended while T3 was away settles in the next turn, if T3 had shown it", () =>
+    Effect.gen(function* () {
+      const cell = yield* driven();
+      cell.opensWith(prelude());
+      const before = yield* makeHarness(cell.transport, "https://cell.test");
+      const harness = yield* makeHarness(cell.transport, "https://cell.test", {
+        providerSessionId: ProviderSessionId.make("session-cell-2"),
+        resume: {
+          ...before.providerThread,
+          pendingBackgroundTasks: [
+            { taskId: "gone", kind: "subagent", description: "Review", runId: RunId.make("run-1") },
+            { taskId: "foreign", kind: "subagent", description: "Never shown" },
+          ],
+        },
+      });
+      assert.deepEqual(harness.providerThread.pendingBackgroundTasks, []);
+      assert.deepEqual(subagentStatuses(harness.allEvents), [], "no turn can hold the rows yet");
+      yield* cell.answerPrompt(202, '{"runId":"A","seq":1}');
+      yield* harness.runtime.startTurn(yield* turnInput(harness.providerThread, "Mine", 2));
+      const { subagent } = yield* harness.takeEvent("subagent.updated");
+      assert.equal(subagent.title, "Review");
+      assert.equal(subagent.runId, "run-2");
+      assert.isNull(subagent.startedAt, "nobody knows when it began");
+      assert.deepEqual(subagentStatuses(harness.allEvents), ["gone:cancelled"]);
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
+  );
+
+  it.live("a cell that cannot be resumed says why and is not to be replaced", () =>
+    Effect.gen(function* () {
+      const cell = yield* driven();
+      cell.opensWith(prelude());
+      const harness = yield* makeHarness(cell.transport, "https://cell.test");
+      const gone = yield* driven();
+      gone.refuses("/state", 502, "Bad gateway");
+      const failure = yield* makeHarness(gone.transport, "https://cell.test", {
+        providerSessionId: ProviderSessionId.make("session-cell-2"),
+        resume: harness.providerThread,
+      }).pipe(Effect.flip);
+      assert.equal(failure._tag, "ProviderAdapterThreadInUseError");
+      assert.equal(failure.message, "The cell answered 502 to GET state");
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
+  );
+
+  it.live("a prompt is reported dropped only when the cell surely did not take it", () =>
+    Effect.gen(function* () {
+      const dropped = Effect.fnUntraced(function* (
+        answer: (cell: DrivenCell) => Effect.Effect<void>,
+        model = "default",
+      ) {
+        const cell = yield* driven();
+        cell.opensWith(prelude());
+        const harness = yield* makeHarness(cell.transport, "https://cell.test");
+        yield* answer(cell);
+        yield* harness.runtime.startTurn(
+          yield* turnInput(harness.providerThread, "Mine", 1, {
+            createdBy: "user",
+            creationSource: "web",
+            model,
+          }),
+        );
+        const terminal = yield* harness.takeEvent("turn.terminal");
+        assert.equal(terminal.status, "failed");
+        return terminal.promptDropped === true;
+      });
+      assert.isTrue(yield* dropped(() => Effect.void, "another-model"), "T3 posts none");
+      assert.isTrue(yield* dropped((cell) => cell.answerPrompt(409, '{"runId":"X"}')));
+      assert.isTrue(yield* dropped((cell) => cell.answerPrompt(403, "Forbidden: another site")));
+      assert.isTrue(
+        yield* dropped((cell) =>
+          cell.answerPrompt(429, '{"runId":null,"error":"spent","code":"usage_limit"}'),
+        ),
+      );
+      assert.isTrue(yield* dropped((cell) => cell.failPrompt("socket hang up")), "idle since");
+      assert.isFalse(
+        yield* dropped((cell) => {
+          cell.states({ running: true, runId: "X" });
+          return cell.failPrompt("socket hang up");
+        }),
+        "a run T3 cannot name may be this prompt's",
+      );
+      assert.isFalse(yield* dropped((cell) => cell.answerPrompt(202, "")));
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
+  );
+
+  it.live("a run the cell started itself is shown whatever the thread's settings are now", () =>
+    Effect.gen(function* () {
+      const cell = yield* driven();
+      cell.opensWith(prelude());
+      const harness = yield* makeHarness(cell.transport, "https://cell.test");
+      yield* cell.send([
+        wakeOpening("B", 1),
+        { type: "assistant", text: "WAKE", runId: "B", seq: 2 },
+        { type: "done", runId: "B", seq: 3 },
+      ]);
+      const { messageId } = yield* harness.takeContinuation;
+      yield* harness.runtime.startTurn(
+        yield* turnInput(harness.providerThread, "", 1, {
+          createdBy: "agent",
+          creationSource: "provider",
+          runtimePolicy: supervised,
+          model: "another-model",
+          ...(messageId === undefined ? {} : { messageId }),
+        }),
+      );
+      const terminal = yield* harness.takeEvent("turn.terminal");
+      assert.equal(terminal.status, "completed", failureOf(terminal)?.message);
+      assert.deepEqual(assistantTexts(harness.allEvents), ["WAKE"]);
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
+  );
+
+  it.live("the thread's changes go to the session while no run of T3's listens", () =>
+    Effect.gen(function* () {
+      const cell = yield* driven();
+      cell.opensWith(prelude());
+      const harness = yield* makeHarness(cell.transport, "https://cell.test");
+      const rosterChange = (size: number) =>
+        harness.takeEvent(
+          "provider_thread.updated",
+          (event) => (event.providerThread.pendingBackgroundTasks?.length ?? 0) === size,
+        );
+      const ended = (taskId: string, seq: number) => ({
+        type: "task",
+        task: { taskId, title: "Marker", status: "completed" },
+        seq,
+      });
+      // Another client's task, before any turn.
+      yield* cell.send([marker(1, "foreign")]);
+      assert.isTrue((yield* rosterChange(1)).sessionScoped);
+      yield* cell.send([ended("foreign", 2)]);
+      assert.isTrue((yield* rosterChange(0)).sessionScoped);
+
+      yield* cell.answerPrompt(202, '{"runId":"A","seq":3}');
+      yield* harness.runtime.startTurn(yield* turnInput(harness.providerThread, "Mine"));
+      yield* cell.send([
+        { type: "user", text: "Mine", runId: "A", seq: 3, origin: "user" },
+        marker(4),
+        { type: "done", runId: "A", seq: 5 },
+      ]);
+      assert.isUndefined((yield* rosterChange(1)).sessionScoped);
+      yield* harness.takeEvent("turn.terminal");
+      yield* cell.send([ended("marker", 6)]);
+      assert.isUndefined((yield* rosterChange(0)).sessionScoped, "the run listens for its task");
+      yield* cell.send([marker(7, "later")]);
+      assert.isTrue((yield* rosterChange(1)).sessionScoped);
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 });

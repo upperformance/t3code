@@ -1,6 +1,6 @@
-// @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off preferSchemaOverJson:off - a plain Node stand-in for celld, used by recorders and tests.
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-timers, effecttsgo/global-date -- a plain Node stand-in for a tenant, used by recorders and tests.
 /**
- * A stand-in for a celld tenant speaking cell protocol 3 on a local port, with a scripted model:
+ * A stand-in for a tenant speaking cell protocol 3 on a local port, with a scripted model:
  * it answers the shared fixture prompts with the real protocol's shape, and with a `token` the
  * login era's refusals, revocation, fail-closed 503 and spent allowance (docs/internals/provider-cell.md).
  */
@@ -34,8 +34,9 @@ export type FakeCellStep =
       readonly resetAt?: string;
     }
   /**
-   * Delegates to a child cell: the run reports the task as running, and once
-   * the run has ended the child finishes and wakes the cell with `wake` steps.
+   * Delegates to a child cell: the run reports the task as running, and once the run has ended the
+   * child finishes and wakes the cell with `wake` steps. A cancelled one wakes it too, to work on
+   * until that run is cancelled as well.
    */
   | {
       readonly type: "delegate";
@@ -120,6 +121,8 @@ interface Project {
   /** The opening event's number of each retained run, oldest first. */
   readonly runStarts: Array<number>;
   readonly tasks: Map<string, Record<string, unknown>>;
+  /** What ended tasks tell the agent, in one run once no other is in progress. */
+  readonly wakes: Array<{ readonly text: string; readonly steps: ReadonlyArray<FakeCellStep> }>;
   readonly answers: Array<string>;
   run: Run | null;
   /** The run that ended last: a repeat of its request id is answered with it, not run again. */
@@ -236,6 +239,7 @@ export async function startFakeCellServer(
         events: [],
         runStarts: [],
         tasks: new Map(),
+        wakes: [],
         answers: [],
         run: null,
         lastRun: null,
@@ -337,11 +341,19 @@ export async function startFakeCellServer(
     target.tasks.set(step.taskId, task);
     broadcast(target, { type: "task", task });
     const text = `[Delegated task ${step.taskId} "${step.title}" completed]\n${step.summary}`;
-    if (target.run) {
-      broadcast(target, { type: "wake", text, runId: target.run.runId, origin: "wake" });
-      return;
-    }
-    startRun(target, text, "wake", step.wake);
+    target.wakes.push({ text, steps: step.wake });
+    drainWakes(target);
+  };
+  const drainWakes = (target: Project) => {
+    if (target.run || target.wakes.length === 0) return;
+    const wakes = target.wakes.splice(0);
+    const text = wakes.map((wake) => wake.text).join("\n\n");
+    startRun(
+      target,
+      text,
+      "wake",
+      wakes.flatMap((wake) => wake.steps),
+    );
   };
 
   /** Why a prompt cannot start a run now, as the cell words it; undefined when it can. */
@@ -531,6 +543,7 @@ export async function startFakeCellServer(
       target.lastRun = run;
       for (const waiter of target.idleWaiters.splice(0)) waiter();
       for (const step of delegated) later(delegateDelayMs, () => finishDelegated(target, step));
+      drainWakes(target);
     })();
     return accepted;
   };
@@ -613,9 +626,9 @@ export async function startFakeCellServer(
     if (path === "/tasks" && request.method === "GET") {
       return json(200, [...target.tasks.values()]);
     }
-    // A cancel names the task: one still with its child is marked cancelled
-    // and announced like any task change; one that already ended is answered
-    // as it is, and one the cell does not have is 404.
+    // A cancel names the task. The child of one that still runs reports its end, which is announced
+    // and wakes the agent before the answer goes out; one that already ended is answered as it is,
+    // and one the cell does not have is 404.
     const taskCancel = /^\/tasks\/([^/]+)\/cancel$/.exec(path);
     if (taskCancel && request.method === "POST") {
       const taskId = decodeURIComponent(taskCancel[1]!);
@@ -626,6 +639,11 @@ export async function startFakeCellServer(
       const cancelled = { ...task, status: "cancelled", finished: Date.now() };
       target.tasks.set(taskId, cancelled);
       broadcast(target, { type: "task", task: cancelled });
+      target.wakes.push({
+        text: `[Delegated task ${taskId} "${String(task.title)}" cancelled]`,
+        steps: [{ type: "shell_until_cancel", command: "sleep 600" }],
+      });
+      drainWakes(target);
       return json(200, cancelled);
     }
     if (path === "/events" && request.method === "GET") {

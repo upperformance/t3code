@@ -1,9 +1,8 @@
 /**
- * Failures the adapter raises before a prompt reaches the cell. Each carries
- * a message written for the thread's error row, because the orchestrator
- * shows the nested cause of a session-open or thread-load failure as is.
+ * Failures before a prompt reaches the cell. T3 shows the nested cause of a failed session or
+ * thread load as is, so each message is written for the thread's error row.
  */
-import { RuntimeMode } from "@t3tools/contracts";
+import { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import * as Schema from "effect/Schema";
 
 export const CELL_RUNTIME_MODE_MESSAGE =
@@ -59,9 +58,8 @@ function cellRefusalText(body: string): string | null {
 }
 
 /**
- * The tenant refused T3's credentials or serves nothing: what the cell said
- * and what the user does about it. One message for the status probe, a
- * thread that cannot attach, a prompt refused and a socket the cell closed.
+ * The tenant refused T3's credentials or serves nothing, with what the user does about it. The
+ * status probe, a failed attach, a refused prompt and a closed socket all show this message.
  */
 export class CellAccessError extends Schema.TaggedError<CellAccessError>()("CellAccessError", {
   baseUrl: Schema.String,

@@ -1101,6 +1101,8 @@ export interface ProviderAdapterSessionRuntime {
     /** Also hide it from the provider's own clients where it can; resuming it must restore it. */
     readonly archive?: boolean;
   }) => Effect.Effect<void, ProviderAdapterError>;
+  /** Asked once its thread is deleted, when the agent's work would go on after the session closed. */
+  readonly cancelBackgroundWork?: (input: { readonly threadId: ThreadId }) => Effect.Effect<void>;
   /** True while an archive by `unloadThread` holds, so the thread is unloaded and asking again is futile. */
   readonly isThreadArchived?: (providerThread: OrchestrationV2ProviderThread) => boolean;
   readonly respondToRuntimeRequest: (

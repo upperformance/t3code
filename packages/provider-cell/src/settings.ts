@@ -1,8 +1,6 @@
-/**
- * Shared by the server driver and the client settings form, so it holds only browser-safe schema
- * code.
- */
-import { makeProviderSettingsSchema, secretSetting, TrimmedString } from "@t3tools/contracts";
+// Shared with the client settings form; keep schema code browser-safe.
+import { TrimmedString } from "@t3tools/contracts/baseSchemas";
+import { makeProviderSettingsSchema, secretSetting } from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
