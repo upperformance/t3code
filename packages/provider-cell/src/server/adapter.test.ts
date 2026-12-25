@@ -422,6 +422,8 @@ describe.concurrent("CellAdapter over the fake cell", () => {
       });
       const terminal = yield* harness.takeEvent("turn.terminal");
       assert.equal(terminal.status, "interrupted");
+      const turn = harness.allEvents.findLast((event) => event.type === "provider_turn.updated");
+      assert.equal(turn?.providerTurn.turnTokenUsage?.usageStatus, "partial");
       const shell = itemsOfType(harness.allEvents, "command_execution").at(-1);
       assert.equal(shell?.status, "interrupted");
       assert.lengthOf(itemsOfType(harness.allEvents, "assistant_message"), 0);
@@ -3736,6 +3738,37 @@ describe.concurrent("CellAdapter over a hand-driven socket", () => {
       }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
+  it.effect("broken connections with a usable one between them are not in a row", () =>
+    Effect.gen(function* () {
+      const cell = yield* driven();
+      cell.opensWith(prelude());
+      const harness = yield* makeHarness(cell.transport, "https://cell.test");
+      yield* cell.answerPrompt(202, '{"runId":"A","seq":1}');
+      yield* harness.runtime.startTurn(yield* turnInput(harness.providerThread, "Mine"));
+      yield* cell.send([{ type: "user", text: "Mine", runId: "A", seq: 1, origin: "user" }]);
+      const usable = prelude({ running: true, runId: "A", seq: 1 });
+      const broken = [usable[0]!, { type: "tasks", tasks: [], seq: 5 }];
+      yield* cell.close;
+      for (const [backoff, opening] of [
+        ["500 millis", broken],
+        ["1 seconds", broken],
+        ["2 seconds", usable],
+        ["5 seconds", broken],
+        ["10 seconds", broken],
+        ["10 seconds", [...usable, { type: "done", runId: "A", seq: 2 }]],
+      ] as const) {
+        cell.opensWith(opening);
+        yield* settle;
+        yield* TestClock.adjust(backoff);
+        yield* settle;
+        if (opening === usable) yield* cell.close;
+      }
+      assert.equal(cell.connects(), 7);
+      const terminal = yield* harness.takeEvent("turn.terminal");
+      assert.equal(terminal.status, "completed", failureOf(terminal)?.message);
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
+  );
+
   it.live(
     "a snapshot numbered below the last applied fails the turn as a transport error and attaches afresh",
     () =>
@@ -3766,6 +3799,25 @@ describe.concurrent("CellAdapter over a hand-driven socket", () => {
         assert.deepEqual(assistantTexts(harness.allEvents, 2), ["NEW"]);
         assert.deepEqual(cell.replayRequests, []);
       }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
+  );
+
+  it.live("of a run queued under another numbering nothing carries over, not even its end", () =>
+    Effect.gen(function* () {
+      const cell = yield* driven();
+      cell.opensWith(prelude());
+      const harness = yield* makeHarness(cell.transport, "https://cell.test");
+      yield* cell.send([
+        { type: "wake", text: "[Delegated task a done]", runId: "A", seq: 1, origin: "wake" },
+        { type: "done", runId: "A", seq: 2 },
+      ]);
+      const request = yield* harness.takeContinuation;
+      cell.opensWith([...prelude(), marker(1)]);
+      yield* cell.close;
+      yield* awaitMarker(harness);
+      const terminal = yield* runContinuation(harness, request, 1);
+      assert.equal(terminal.status, "failed");
+      assert.include(failureOf(terminal)?.message ?? "", "its result stayed in the cell");
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
   it.effect(
@@ -4139,6 +4191,28 @@ describe.concurrent("CellAdapter over a hand-driven socket", () => {
       assert.include(rosters, "child", "a starting task is pending background work");
       assert.equal(rosters.at(-1), "", "a completed task leaves the roster");
       assert.isFalse(yield* harness.runtime.hasPendingBackgroundWork!);
+    }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
+  );
+
+  it.live("a running task the cell takes off its list settles as cancelled", () =>
+    Effect.gen(function* () {
+      const cell = yield* driven();
+      cell.opensWith(prelude());
+      const harness = yield* makeHarness(cell.transport, "https://cell.test");
+      yield* cell.answerPrompt(202, '{"runId":"A","seq":1}');
+      yield* harness.runtime.startTurn(yield* turnInput(harness.providerThread, "Delegate"));
+      yield* cell.send([
+        { type: "user", text: "Delegate", runId: "A", seq: 1, origin: "user" },
+        { type: "task", task: { taskId: "child", title: "Child", status: "running" }, seq: 2 },
+        { type: "task", task: { taskId: "child", removed: true }, seq: 3 },
+        marker(4),
+      ]);
+      yield* awaitMarker(harness);
+      assert.deepEqual(subagentStatuses(harness.allEvents), [
+        "child:running",
+        "child:cancelled",
+        "marker:running",
+      ]);
     }).pipe(Effect.scoped, Effect.provide(adapterLayer)),
   );
 
