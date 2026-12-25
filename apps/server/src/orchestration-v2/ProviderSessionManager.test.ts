@@ -2735,6 +2735,61 @@ it.effect("ProviderSessionManagerV2 terminal detach revokes the thread's MCP cre
 );
 
 it.effect.each([
+  { deleted: true, asked: 1, hook: "succeeds", cancel: Effect.void },
+  { deleted: true, asked: 1, hook: "dies", cancel: Effect.die("no cell") },
+  { deleted: false, asked: 0, hook: "succeeds", cancel: Effect.void },
+])(
+  "ProviderSessionManagerV2 cancels work that outlives its session only for a deleted thread (deleted: $deleted, hook $hook)",
+  ({ deleted, asked, cancel }) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const threadId = ThreadId.make("thread-provider-session-manager-outliving-work");
+      const cancelled: Array<ThreadId> = [];
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        const created = yield* makeThreadCreatedEvent({ idAllocator, threadId, now });
+        yield* eventSink.write({ events: [created] });
+        yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+        yield* eventSink.write({
+          events: [
+            {
+              ...created,
+              id: yield* idAllocator.allocate.event({ threadId }),
+              ...(deleted
+                ? { type: "thread.deleted", payload: { ...created.payload, deletedAt: now } }
+                : { type: "thread.archived", payload: { ...created.payload, archivedAt: now } }),
+            },
+          ],
+        });
+
+        yield* manager.detach({ providerSessionId, threadId, revokeMcpCredential: true });
+
+        assert.deepEqual(cancelled, Array(asked).fill(threadId));
+        assert.equal((yield* Ref.get(state)).closeCount, 1, "the detach goes on either way");
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            capabilities: ExclusiveCapabilities,
+            runtime: {
+              cancelBackgroundWork: (input) =>
+                Effect.sync(() => cancelled.push(input.threadId)).pipe(Effect.andThen(cancel)),
+            },
+          }),
+        ),
+      );
+    }),
+);
+
+it.effect.each([
   { name: "default load key", normalizeThreadLoadModelSelection: undefined },
   {
     name: "Codex load key",

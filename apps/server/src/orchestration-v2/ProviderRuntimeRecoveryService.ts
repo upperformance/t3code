@@ -143,6 +143,30 @@ function providerThreadHasPendingBackgroundTasks(
   return (providerThread.pendingBackgroundTasks?.length ?? 0) > 0;
 }
 
+// A cell works on without this server, and its next session takes its delegated tasks back.
+const outlivesServer = (record: { readonly driver: string }) => record.driver === "cell";
+
+/** Leaves out the work this restart did not end. */
+function withoutOutlivingWork(
+  projection: ProjectionStore.ProjectionRuntimeRecoveryState,
+): ProjectionStore.ProjectionRuntimeRecoveryState {
+  if (!projection.providerThreads.some(outlivesServer)) return projection;
+  const outliving = (task: {
+    readonly origin: OrchestrationV2Subagent["origin"];
+    readonly driver: string;
+  }) => task.origin === "provider_native" && outlivesServer(task);
+  const taskIds = new Set(projection.subagents.filter(outliving).map((task) => task.id));
+  return {
+    ...projection,
+    nodes: projection.nodes.filter((node) => !taskIds.has(node.id)),
+    subagents: projection.subagents.filter((task) => !taskIds.has(task.id)),
+    turnItems: projection.turnItems.filter((item) => item.type !== "subagent" || !outliving(item)),
+    providerThreads: projection.providerThreads.map((thread) =>
+      outlivesServer(thread) ? { ...thread, pendingBackgroundTasks: [] } : thread,
+    ),
+  };
+}
+
 function resolveStaleBackgroundItemProviderInstanceId(
   item: OrchestrationV2ThreadProjection["turnItems"][number],
   projection: ProjectionStore.ProjectionRuntimeRecoveryState,
@@ -270,7 +294,7 @@ export const make = Effect.gen(function* () {
       stoppedThisPass: ReadonlyMap<string, RecoverySession> = new Map(),
     ) {
       const now = yield* DateTime.now;
-      const projection = yield* rewindUnacceptedRuns(stored);
+      const projection = withoutOutlivingWork(yield* rewindUnacceptedRuns(stored));
       let runs = [] as Array<OrchestrationV2ThreadProjection["runs"][number]>;
       for (const run of nonterminalRuns(projection)) {
         if (run.status === "waiting") {
@@ -1079,7 +1103,10 @@ export const make = Effect.gen(function* () {
           payload: {
             ...providerThread,
             status: needsIdle ? "idle" : providerThread.status,
-            pendingBackgroundTasks: [],
+            pendingBackgroundTasks: outlivesServer(providerThread)
+              ? (stored.providerThreads.find((thread) => thread.id === providerThread.id)
+                  ?.pendingBackgroundTasks ?? [])
+              : [],
             updatedAt: now,
           },
         });

@@ -315,8 +315,9 @@ const CUSTOM_MODEL_PLACEHOLDER_BY_KIND: Partial<Record<ProviderDriverKind, strin
 export const customModelPlaceholder = (driver: ProviderDriverKind | null): string =>
   (driver && CUSTOM_MODEL_PLACEHOLDER_BY_KIND[driver]) ?? "model-slug";
 
-/** Antigravity's models come from its own account only. */
-export const supportsCustomModels = (driver: string | null): boolean => driver !== "antigravity";
+/** Antigravity's models come from its own account only, and a cell's one model from its tenant. */
+export const supportsCustomModels = (driver: string | null): boolean =>
+  driver !== "antigravity" && driver !== "cell";
 
 /** The options T3 Code knows how to pass to a driver, labelled in the UI language. */
 export const optionPresets = (

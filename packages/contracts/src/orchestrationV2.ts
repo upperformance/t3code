@@ -1249,7 +1249,11 @@ export function orchestrationV2SubagentDisplayStatus(
   return subagent.status === "idle" && subagent.parked === true ? "waiting" : subagent.status;
 }
 
-const NATIVE_SUBAGENT_STOP_DRIVERS: ReadonlySet<string> = new Set(["claudeAgent", "githubCopilot"]);
+const NATIVE_SUBAGENT_STOP_DRIVERS: ReadonlySet<string> = new Set([
+  "claudeAgent",
+  "githubCopilot",
+  "cell",
+]);
 
 /** Whether the agent that started this subagent can stop it alone, leaving its own turn running. */
 export const canStopNativeSubagent = (

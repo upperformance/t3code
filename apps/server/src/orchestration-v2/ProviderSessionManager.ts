@@ -4427,6 +4427,28 @@ export const layerWithOptions = (
           function* (input) {
             const key = sessionKey(input.providerSessionId);
             const currentEntry = (yield* Ref.get(sessions)).get(key);
+            const cancelBackgroundWork = currentEntry?.exposedRuntime.cancelBackgroundWork;
+            if (
+              cancelBackgroundWork !== undefined &&
+              currentEntry?.attachedThreadIds.has(input.threadId) === true
+            ) {
+              // Best effort: nothing shows a deleted thread's work any more.
+              yield* projectionStore.getThread(input.threadId).pipe(
+                Effect.flatMap((thread) =>
+                  thread.deletedAt === null
+                    ? Effect.void
+                    : cancelBackgroundWork({ threadId: input.threadId }),
+                ),
+                Effect.timeout(UNLOAD_THREAD_TIMEOUT_MS),
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("orchestration-v2.driver-session.detach-cancel-work-failed", {
+                    providerSessionId: input.providerSessionId,
+                    threadId: input.threadId,
+                    cause,
+                  }),
+                ),
+              );
+            }
             let detachedProviderThreads: ReadonlyArray<OrchestrationV2ProviderThread> = [];
             if (currentEntry?.supportsMultipleProviderThreads === true) {
               const projection = yield* Effect.option(
