@@ -17,15 +17,6 @@ export class CellRuntimeModeError extends Schema.TaggedError<CellRuntimeModeErro
   }
 }
 
-export class CellModelError extends Schema.TaggedError<CellModelError>()("CellModelError", {
-  requested: Schema.String,
-  available: Schema.String,
-}) {
-  override get message(): string {
-    return `This cell runs ${this.available} and cannot switch to ${this.requested}. Pick Default or ${this.available} in the model picker and send the message again.`;
-  }
-}
-
 /**
  * How a tenant refuses T3 rather than one request: 401 no session (no token, or an ended one), 403
  * judged another site's or not allowed, 503 a base domain without SESSION_SECRET. 4401 is a socket's 401.

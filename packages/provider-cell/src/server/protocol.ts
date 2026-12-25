@@ -124,6 +124,7 @@ const prompted = { ...runScoped, origin: Schema.Literals(["user", "wake"]) };
 export const CellEvent = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("state"),
+    model: Schema.optional(Schema.String),
     running: Schema.Boolean,
     runId: Schema.NullOr(Schema.String),
     ...identified,

@@ -1161,42 +1161,40 @@ describe.concurrent("CellAdapter over the fake cell", () => {
     }).pipe(Effect.scoped, Effect.provide(liveLayer)),
   );
 
-  it.live("accepts only Default or the tenant's model", () =>
+  it.live("a thread follows the model its tenant runs, also one deployed while it is open", () =>
     Effect.gen(function* () {
       const fake = yield* fakeCell({ model: "gpt-6-astra" });
       const transport = yield* liveTransport;
       const made = yield* makeAdapter(transport, fake.baseUrl);
       const harness = yield* openHarness(made, {
-        modelSelection: { instanceId: INSTANCE_ID, model: "gpt-6-astra" },
+        modelSelection: { instanceId: INSTANCE_ID, model: "gpt-5" },
       });
-      const other = yield* harness.runtime
-        .ensureThread({
-          threadId: THREAD_ID,
-          modelSelection: { instanceId: INSTANCE_ID, model: "gpt-5" },
-          runtimePolicy: fullAccess,
-        })
-        .pipe(Effect.result);
-      assert.isTrue(other._tag === "Failure");
-      if (other._tag !== "Failure") return;
-      assert.include(String(Reflect.get(other.failure, "cause")), "cannot switch to gpt-5");
-      yield* harness.runtime.startTurn(
-        yield* turnInput(harness.providerThread, "Hello", 1, {
-          createdBy: "user",
-          creationSource: "web",
-          model: "gpt-5",
-        }),
-      );
-      const refused = yield* harness.takeEvent("turn.terminal");
-      assert.equal(refused.status, "failed");
-      assert.equal(failureOf(refused)?.class, "validation_error");
-      yield* harness.runtime.startTurn(
-        yield* turnInput(harness.providerThread, "Respond with exactly: hi", 2, {
-          createdBy: "user",
-          creationSource: "web",
-          model: "gpt-6-astra",
-        }),
-      );
-      assert.equal((yield* harness.takeEvent("turn.terminal")).status, "completed");
+      /** Every change T3 was told of by the end of an answered turn. */
+      const changesAfter = Effect.fnUntraced(function* (ordinal: number, model: string) {
+        yield* harness.runtime.startTurn(
+          yield* turnInput(harness.providerThread, "Respond with exactly: hi", ordinal, {
+            createdBy: "user",
+            creationSource: "web",
+            model,
+          }),
+        );
+        assert.equal((yield* harness.takeEvent("turn.terminal")).status, "completed");
+        return harness.allEvents.flatMap((event) =>
+          event.type === "thread_model_selection.updated" ? [event.modelChange] : [],
+        );
+      });
+      const first = { from: "gpt-5", to: "gpt-6-astra" };
+      assert.deepEqual(yield* changesAfter(1, "gpt-5"), [first]);
+      assert.deepEqual(yield* changesAfter(2, "gpt-6-astra"), [first]);
+
+      fake.deployModel("gpt-7-nova");
+      // Its answer comes over the next connection, which names the model.
+      assert.deepEqual(yield* changesAfter(3, "default"), [first]);
+      assert.deepEqual(yield* changesAfter(4, "gpt-7-nova"), [first]);
+      assert.deepEqual(yield* changesAfter(5, "gpt-6-astra"), [
+        first,
+        { from: "gpt-6-astra", to: "gpt-7-nova" },
+      ]);
     }).pipe(Effect.scoped, Effect.provide(liveLayer)),
   );
 

@@ -45,7 +45,7 @@ const snapshot = (
     presentation: CELL_PRESENTATION,
     enabled,
     checkedAt,
-    // The tenant decides the model; the catalog is that one entry, and the adapter refuses any other.
+    // The tenant decides the model; the catalog is that one entry.
     models: model
       ? [{ slug: model, name: model, isCustom: false, isDefault: true, capabilities: null }]
       : [],

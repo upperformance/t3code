@@ -28,7 +28,7 @@ Then pick Cell in a thread's model picker, and set the thread to **Full access**
 
 - **No local files**: The diff view, checkpoints, worktrees, and the terminal show the local project, which the cell never changes.
 - **Permissions**: Cell runs only in **Full access**. The cell is its own sandbox, which cannot reach your machine or the network, so there is nothing to approve. A thread in another mode does not run: its message fails with a note to switch and send it again.
-- **Model**: The tenant decides it. The picker shows that one model and **Default**, which means the same.
+- **Model**: The tenant decides it, and the picker shows that one. When its operator changes it, your threads go on with the new one.
 - **Attachments** are not delivered to a cell. Send text only.
 - **Forks and side chats** get the conversation but none of the files: they start with a cell of their own, which is empty. The same holds for a thread you switch to Cell from another provider. A thread that you switch back to Cell goes on in the cell it had, and its agent learns what was said meanwhile. **Rewind** is not available.
 - **Fresh sessions**: A cell has one conversation, so `/clear`, and a schedule that starts a fresh session in the same thread, send nothing: the message fails with a note. Choose **New conversation** on the tenant's page to start over with the same files, or start a new thread.

@@ -43,7 +43,6 @@ import {
   CELL_ACCESS_STATUSES,
   CELL_RUNTIME_MODE_MESSAGE,
   CELL_SESSION_CLOSE,
-  CellModelError,
   CellRuntimeModeError,
   CellAccessError,
   cellAccessError,
@@ -1199,6 +1198,7 @@ export const makeCellAdapter = Effect.fn("makeCellAdapter")(function* (
               return yield* breakConnection(link, `the cell sent ${event.type} before state`);
             }
             yield* reportMisnamed(event.misnamed);
+            tenantModel = event.model ?? tenantModel;
             const timer = yield* Effect.sleep(ROSTER_TIMEOUT_MS).pipe(
               Effect.andThen(
                 Queue.offer(inbox, { type: "roster_timeout", connection: link.ordinal }),
@@ -1363,14 +1363,6 @@ export const makeCellAdapter = Effect.fn("makeCellAdapter")(function* (
         ),
       );
 
-      const modelMismatch = (model: string) =>
-        model === DEFAULT_MODEL || tenantModel === undefined || model === tenantModel
-          ? undefined
-          : new CellModelError({ requested: model, available: tenantModel });
-      const checkModel = (model: string) => {
-        const mismatch = modelMismatch(model);
-        return mismatch === undefined ? Effect.void : Effect.fail(mismatch);
-      };
       /**
        * `/clear` or a schedule starts a fresh session: a new row, for which T3 has no history. To
        * recover a thread T3 forces a new native one, or found the row's marked broken.
@@ -1396,7 +1388,6 @@ export const makeCellAdapter = Effect.fn("makeCellAdapter")(function* (
         project = cellThreadProject(requested);
         const state = yield* readState();
         tenantModel = state.model;
-        yield* checkModel(args.modelSelection.model);
         const existing = args.existingProviderThread;
         checkOccupied(args, state);
         const restored = readRestoredRun(existing?.nativeConversationHeadRef);
@@ -1510,7 +1501,6 @@ export const makeCellAdapter = Effect.fn("makeCellAdapter")(function* (
           if (project !== cellThreadProject(known) || thread.appThreadId !== args.threadId) {
             return yield* protocolError("Open a new session to attach another cell");
           }
-          yield* checkModel(args.modelSelection.model);
           if (existing?.nativeThreadRef === null) {
             const state = yield* readState().pipe(
               Effect.catchTags({ CellAccessLost: ({ refused }) => Effect.fail(refused) }),
@@ -1626,7 +1616,6 @@ export const makeCellAdapter = Effect.fn("makeCellAdapter")(function* (
       /** Why this prompt cannot go to the cell at all. */
       const checkPrompt = ({
         runtimePolicy,
-        modelSelection,
         message,
       }: ProviderAdapter.ProviderAdapterTurnInput): TurnFailure | undefined => {
         if (occupied) {
@@ -1636,12 +1625,25 @@ export const makeCellAdapter = Effect.fn("makeCellAdapter")(function* (
         if (runtimePolicy.runtimeMode !== FULL_ACCESS) {
           return { message: CELL_RUNTIME_MODE_MESSAGE, class: "permission_error" };
         }
-        const mismatch = modelMismatch(modelSelection.model);
-        if (mismatch !== undefined) return { message: mismatch.message, class: "validation_error" };
         return message.attachments.length > 0
           ? { message: messages.ATTACHMENTS_MESSAGE, class: "validation_error" }
           : undefined;
       };
+      /** The tenant decides the model. A thread stored with another one, since changed, follows it. */
+      const followModel = ({
+        threadId,
+        modelSelection: { instanceId, model },
+      }: ProviderAdapter.ProviderAdapterTurnInput) =>
+        tenantModel === undefined || model === tenantModel || model === DEFAULT_MODEL
+          ? Effect.void
+          : emit({
+              type: "thread_model_selection.updated",
+              driver: CELL_PROVIDER,
+              threadId,
+              instanceId,
+              modelChange: { from: model, to: tenantModel },
+              changes: [],
+            });
       const start = Effect.fn("CellAdapter.startTurn")(function* (
         turnInput: ProviderAdapter.ProviderAdapterTurnInput,
       ) {
@@ -1748,6 +1750,7 @@ export const makeCellAdapter = Effect.fn("makeCellAdapter")(function* (
                   : "completed",
               );
             } else {
+              yield* followModel(turnInput);
               // No restart continuation took it back, so its output follows this turn.
               const restored = wakes.find(({ kind, offered }) => kind === "restored" && !offered);
               if (restored !== undefined) yield* offerRun(restored);

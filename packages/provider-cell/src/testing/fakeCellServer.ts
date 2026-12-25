@@ -75,6 +75,8 @@ export interface FakeCellServer {
   readonly revokeToken: (reason?: string) => void;
   /** The tenant's daily allowance is spent until `resetAt`: prompts are refused as the usage limit. */
   readonly spendAllowance: (resetAt: string | null) => void;
+  /** The operator deploys the tenant with another model, which closes every socket. */
+  readonly deployModel: (model: string) => void;
   /** Ends the project's run as the cell's own page would, without going through the client. */
   readonly cancelRun: (project: string) => void;
   /** Starts a run as another client of the same cell would; T3's prompt then answers 409. */
@@ -129,7 +131,6 @@ interface Project {
   lastRun: Run | null;
   runs: number;
   seq: number;
-  model: string;
   configured: boolean;
   misnamed: string | null;
 }
@@ -220,6 +221,7 @@ export async function startFakeCellServer(
   const delegateDelayMs = options.delegateDelayMs ?? 20;
   const projects = new Map<string, Project>();
   const timers = new Set<NodeJS.Timeout>();
+  let model = options.model ?? "gpt-6-astra";
   let rejectSockets = false;
   /** Why the token no longer holds, once it was revoked. */
   let revoked: string | undefined;
@@ -245,7 +247,6 @@ export async function startFakeCellServer(
         lastRun: null,
         runs: 0,
         seq: 0,
-        model: options.model ?? "gpt-6-astra",
         configured: options.configured ?? true,
         misnamed: null,
       };
@@ -257,7 +258,7 @@ export async function startFakeCellServer(
   const stateOf = (target: Project) => ({
     protocol: PROTOCOL_LEVEL,
     version,
-    model: target.model,
+    model,
     running: target.run !== null,
     runId: target.run?.runId ?? null,
     requestId: target.run?.requestId ?? null,
@@ -275,6 +276,11 @@ export async function startFakeCellServer(
     const payload = JSON.stringify(event);
     for (const socket of target.sockets) {
       if (socket.readyState === socket.OPEN) socket.send(payload);
+    }
+  };
+  const dropSockets = () => {
+    for (const target of projects.values()) {
+      for (const ws of target.sockets) ws.close(1001, "The cell moved");
     }
   };
   /** The log keeps the last 20,000 events or the last 200 runs, whichever is smaller. */
@@ -737,10 +743,10 @@ export async function startFakeCellServer(
     prompts: (name) => projects.get(name)?.prompts ?? [],
     cancels: (name) => projects.get(name)?.cancels ?? [],
     taskCancels: (name) => projects.get(name)?.taskCancels ?? [],
-    dropSockets: () => {
-      for (const target of projects.values()) {
-        for (const ws of target.sockets) ws.close(1001, "The cell moved");
-      }
+    dropSockets,
+    deployModel: (deployed) => {
+      model = deployed;
+      dropSockets();
     },
     rejectSockets: (reject) => {
       rejectSockets = reject;

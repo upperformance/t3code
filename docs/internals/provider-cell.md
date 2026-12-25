@@ -54,8 +54,9 @@ one without a URL can do nothing.
 - **T3's MCP tools.** Its agent has a fixed tool list and no network.
 - **Attachments and streamed text.** The adapter refuses a turn with an attachment instead of
   pretending the agent saw it. Text arrives when a model step ends.
-- **Models.** The tenant decides the one model. `default` always means it; any other name than the
-  one `GET state` gives is refused.
+- **Models.** The tenant decides the one model, and `state` names it on every connection. A thread
+  stored with another one, which the operator has changed since, goes on with the tenant's, and T3
+  is told so (`thread_model_selection.updated`).
 - **A row in `model-manifest.json` and an updater.** Nothing on the environment can update a cell.
   The protocol level in `GET state` is the version check.
 
@@ -98,7 +99,7 @@ since a proxy may have answered for a cell that did start the run.
 A reconnect may come between the prompt and its answer. A snapshot numbered below the run's first
 event was taken before the run began and says nothing about it.
 
-Runtime mode, model and attachments are checked for prompts only. A run the cell started by itself,
+Runtime mode and attachments are checked for prompts only. A run the cell started by itself,
 or one taken back after a restart, is shown whatever the thread is set to by then.
 
 ## Stop
