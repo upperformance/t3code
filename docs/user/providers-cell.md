@@ -30,7 +30,7 @@ Then pick Cell in a thread's model picker, and set the thread to **Full access**
 - **Permissions**: Cell runs only in **Full access**. The cell is its own sandbox, which cannot reach your machine or the network, so there is nothing to approve. A thread in another mode does not run: its message fails with a note to switch and send it again.
 - **Model**: The tenant decides it. The picker shows that one model and **Default**, which means the same.
 - **Attachments** are not delivered to a cell. Send text only.
-- **Forks and side chats** get the conversation but none of the files: they start with a cell of their own, which is empty. The same holds for a thread you switch to Cell from another provider. **Rewind** is not available.
+- **Forks and side chats** get the conversation but none of the files: they start with a cell of their own, which is empty. The same holds for a thread you switch to Cell from another provider. A thread that you switch back to Cell goes on in the cell it had, and its agent learns what was said meanwhile. **Rewind** is not available.
 - **Compaction**: The cell shortens a long conversation by itself; there is no `/compact`.
 - **T3 Code's tools** and your MCP servers do not reach a cell, so its agent cannot link pull requests or delegate to T3 threads.
 - **Text generation** for thread titles and commit messages uses another provider, and a cell [suggests no next prompt](./composer.md#suggested-next-prompt).

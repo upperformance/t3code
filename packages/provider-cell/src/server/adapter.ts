@@ -1879,6 +1879,7 @@ export const makeCellAdapter = Effect.fn("makeCellAdapter")(function* (
         driver: CELL_PROVIDER,
         providerSessionId: input.providerSessionId,
         providerSession: session,
+        canResumeAfterRestart: true,
         events: Stream.fromQueue(events),
         // A session whose token was refused reads nothing more, so it waits for nothing.
         hasPendingBackgroundWork: Effect.sync(
