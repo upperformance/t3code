@@ -3,6 +3,7 @@ import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient";
 import * as NodeWS from "@effect/platform-node/NodeWS";
 import { assert, describe, it } from "@effect/vitest";
 import {
+  ContextHandoffId,
   MessageId,
   NodeId,
   ProjectId,
@@ -690,6 +691,48 @@ describe.concurrent("CellAdapter over the fake cell", () => {
       );
       assert.equal((yield* resumed.takeEvent("turn.terminal")).status, "completed");
       assert.deepEqual(fake.prompts(project), ["Respond with exactly: later"]);
+    }).pipe(Effect.scoped, Effect.provide(liveLayer)),
+  );
+
+  /** Starts a turn with `text` and waits for its end. */
+  const ask = Effect.fnUntraced(function* (
+    { runtime, takeEvent }: Harness,
+    providerThread: OrchestrationV2ProviderThread,
+    text: string,
+    ordinal = 1,
+  ) {
+    yield* runtime.startTurn(yield* turnInput(providerThread, text, ordinal));
+    return yield* takeEvent("turn.terminal");
+  });
+
+  it.live("a new native thread for a handoff in doubt is the same cell under another name", () =>
+    Effect.gen(function* () {
+      const fake = yield* fakeCell();
+      const made = yield* makeAdapter(yield* liveTransport, fake.baseUrl);
+      const project = yield* cellProjectName("t3-", THREAD_ID);
+      const harness = yield* openHarness(made);
+      yield* ask(harness, harness.providerThread, "One");
+      const first = activeTurnId(harness.allEvents);
+      const renamed = yield* harness.runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: defaultModel,
+        runtimePolicy: fullAccess,
+        existingProviderThread: {
+          ...harness.providerThread,
+          nativeThreadRef: null,
+          handoffIds: [ContextHandoffId.make("handoff-1")],
+        },
+      });
+      assert.notEqual(renamed.nativeThreadRef?.nativeId, project);
+      assert.equal((yield* ask(harness, renamed, "Two")).status, "completed");
+      assert.notEqual(activeTurnId(harness.allEvents), first);
+      const later = yield* openHarness(made, {
+        providerSessionId: ProviderSessionId.make("session-cell-2"),
+        resume: renamed,
+      });
+      assert.deepEqual(later.providerThread.nativeThreadRef, renamed.nativeThreadRef);
+      yield* ask(later, later.providerThread, "Three", 2);
+      assert.deepEqual(fake.prompts(project), ["One", "Two", "Three"]);
     }).pipe(Effect.scoped, Effect.provide(liveLayer)),
   );
 

@@ -56,8 +56,8 @@ export function assertCellProviderThreadResumeOutput(
   assert.lengthOf(projection.providerThreads, 1, "resume must keep one provider thread");
   assert.match(
     projection.providerThreads[0]?.nativeThreadRef?.nativeId ?? "",
-    /^t3-[0-9a-f]{20}$/,
-    "the cell project name is the hashed thread id",
+    /^t3-[0-9a-f]{20}#[0-9a-f]{8}$/,
+    "the cell project name is the hashed thread id, and a tag of the native thread follows it",
   );
   const answers = projection.turnItems.flatMap((item) =>
     item.type === "assistant_message" ? [item.text] : [],

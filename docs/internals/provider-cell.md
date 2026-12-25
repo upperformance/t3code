@@ -19,9 +19,10 @@ project's files itself, and works on whether or not T3 listens. Three things fol
 - **The cell is the thread's only copy.** One thread is one cell project. Its name is the instance's
   prefix and 20 hex characters of a hash of the whole thread id: fixed in width, so that child cells
   keep room for their suffix below a Durable Object name's 64 characters, and never a slice of the
-  id, so that two ids with a common tail cannot share a cell. The name is the thread's native ref
-  and is read back from there. T3 never sends the cell its own history back, never starts another
-  cell in place of one it cannot reach (`resumeThread` fails with
+  id, so that two ids with a common tail cannot share a cell. It is read back from the thread's
+  native ref, where a tag of the native thread's own may follow it: T3 may ask for a new native
+  thread and tells it from the last by its id, but the cell has one conversation. T3 never starts
+  another cell in place of one it cannot reach (`resumeThread` fails with
   `ProviderAdapterThreadInUseError`, whose message is the cell's reason), and never deletes one.
 - **Its work outlives T3's sessions.** A closed socket, a released session or a stopped server ends
   nothing in the cell. Whatever T3 wants ended it must ask for, and what it does not end it must be
@@ -177,7 +178,9 @@ Not recovered:
 - A run the cell started by itself while no session was open. Its answer is in the cell's transcript.
 - A prompt whose 202 had not arrived. The next one is refused, naming a run T3 cannot prove to be
   its own.
-- A handoff in that window. Its delivery stays pending, and the thread's next turns fail.
+
+A handoff in that window may have arrived or not, so T3 opens a new native thread, which is the same
+cell under another tag, and hands the history over again. The cell's transcript may hold it twice.
 
 ## Deletion
 

@@ -8,6 +8,7 @@ import { CommandId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
 import { CellSettings } from "@t3tools/provider-cell/settings";
 import {
+  cellThreadProject,
   makeHttpCellTransport,
   startFakeCellServer,
   type CellTransport,
@@ -132,6 +133,9 @@ const isDelegating = (projection: OrchestrationV2ThreadProjection) =>
     (item) => item.type === "assistant_message" && item.text === "STARTED",
   ) && projection.subagents.some((subagent) => subagent.status === "running");
 
+const projectOf = ({ providerThreads: [thread] }: OrchestrationV2ThreadProjection) =>
+  cellThreadProject(thread?.nativeThreadRef?.nativeId ?? "");
+
 /** The thread's head names the run it can take back, up to its first answer. */
 const isResumable = ({ providerThreads: [thread] }: OrchestrationV2ThreadProjection) =>
   thread?.nativeConversationHeadRef?.strength === "strong" &&
@@ -238,8 +242,11 @@ describe("work a cell goes on with", () => {
         return { projection, childStatuses };
       }).pipe(Effect.provide(layer({ ...options, recoverOnStartup: true })), Effect.scoped);
 
-      const project = projection.providerThreads[0]?.nativeThreadRef?.nativeId ?? "";
-      assert.deepEqual(cell.prompts(project), [PROMPT], "the restart posts no prompt");
+      assert.deepEqual(
+        cell.prompts(projectOf(projection)),
+        [PROMPT],
+        "the restart posts no prompt",
+      );
       const [cut, continuation, wake] = projection.runs;
       assert.equal(cut?.status, "cancelled");
       assert.deepEqual(cut?.restartCancelledBackgroundWork ?? [], []);
@@ -311,8 +318,7 @@ describe("work a cell goes on with", () => {
         });
         yield* Deferred.await(ended);
         assert.deepEqual(answered, cancels);
-        const project = delegating.providerThreads[0]?.nativeThreadRef?.nativeId ?? "";
-        yield* Effect.promise(() => cell.onceIdle(project));
+        yield* Effect.promise(() => cell.onceIdle(projectOf(delegating)));
       }).pipe(Effect.provide(layer({})), Effect.scoped);
     }).pipe(Effect.scoped, provideDeterministicTestRuntime, Effect.provide(layerLiveCell)),
   );

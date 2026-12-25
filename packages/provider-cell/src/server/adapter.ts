@@ -56,6 +56,7 @@ import {
   cellApiUrl,
   cellAuthorizationHeaders,
   cellProjectName,
+  cellThreadProject,
   cellSocketUrl,
   classifyCellDone,
   isCellRunEvent,
@@ -1371,7 +1372,7 @@ export const makeCellAdapter = Effect.fn("makeCellAdapter")(function* (
         requested: string,
         args: ProviderAdapter.ProviderAdapterEnsureThreadInput,
       ) {
-        project = requested;
+        project = cellThreadProject(requested);
         const state = yield* readState();
         tenantModel = state.model;
         yield* checkModel(args.modelSelection.model);
@@ -1425,7 +1426,7 @@ export const makeCellAdapter = Effect.fn("makeCellAdapter")(function* (
           ProviderAdapter.ProviderAdapterProtocolError | CellAccessError
         >();
         ready = connected;
-        socketFiber = yield* runSocket(requested).pipe(Effect.forkIn(scope));
+        socketFiber = yield* runSocket(project).pipe(Effect.forkIn(scope));
         yield* Deferred.await(connected).pipe(
           Effect.timeout(requestTimeoutMs),
           Effect.catchTags({
@@ -1474,16 +1475,21 @@ export const makeCellAdapter = Effect.fn("makeCellAdapter")(function* (
         ) {
           return yield* protocolError("Cell thread belongs to another provider instance");
         }
-        const requested =
+        const known =
           existing?.nativeThreadRef?.nativeId ??
           input.initialNativeThreadId ??
           (yield* cellProjectName(projectPrefix, args.threadId));
+        // A row without a native thread wants a new one, which T3 tells from the last by its name.
+        const requested =
+          existing?.nativeThreadRef === null
+            ? `${cellThreadProject(known)}#${(yield* randomUuidV4).slice(0, 8)}`
+            : known;
         if (thread) {
-          if (project !== requested || thread.appThreadId !== args.threadId) {
+          if (project !== cellThreadProject(known) || thread.appThreadId !== args.threadId) {
             return yield* protocolError("Open a new session to attach another cell");
           }
           yield* checkModel(args.modelSelection.model);
-          return thread;
+          return { ...thread, nativeThreadRef: nativeRef(requested, "strong") };
         }
         return yield* attach(requested, args).pipe(
           Effect.onError(() => forgetAttach),
@@ -1495,7 +1501,7 @@ export const makeCellAdapter = Effect.fn("makeCellAdapter")(function* (
         candidate.driver === CELL_PROVIDER &&
         candidate.providerInstanceId === options.instanceId &&
         candidate.appThreadId === thread.appThreadId &&
-        candidate.nativeThreadRef?.nativeId === project;
+        cellThreadProject(candidate.nativeThreadRef?.nativeId ?? "") === project;
 
       /** The opening event of T3's prompt: the one with the request id T3 posted it with. */
       const findOpener = (turn: ActiveTurn) =>
@@ -1621,7 +1627,7 @@ export const makeCellAdapter = Effect.fn("makeCellAdapter")(function* (
           return yield* protocolError("Cell does not support a separate Plan mode");
         }
         const { message, providerTurnOrdinal } = turnInput;
-        const nativeId = `${project}:turn:${providerTurnOrdinal}`;
+        const nativeId = `${turnInput.providerThread.nativeThreadRef?.nativeId}:turn:${providerTurnOrdinal}`;
         const providerTurnId = idAllocator.derive.providerTurn({
           driver: CELL_PROVIDER,
           nativeTurnId: `${options.instanceId}:${nativeId}`,

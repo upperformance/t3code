@@ -11,7 +11,11 @@ import * as WS from "@effect/platform-node/NodeWS";
 import { CommandId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
 import { CellSettings } from "@t3tools/provider-cell/settings";
-import { makeHttpCellTransport, type CellTransport } from "@t3tools/provider-cell/testing";
+import {
+  cellThreadProject,
+  makeHttpCellTransport,
+  type CellTransport,
+} from "@t3tools/provider-cell/testing";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as Duration from "effect/Duration";
@@ -333,7 +337,7 @@ const until = Effect.fn("LiveCellDriver.until")(function* <E>(
 });
 
 const projectOf = (projection: OrchestrationV2ThreadProjection) =>
-  projection.providerThreads[0]?.nativeThreadRef?.nativeId ?? "";
+  cellThreadProject(projection.providerThreads[0]?.nativeThreadRef?.nativeId ?? "");
 
 const stepsFor = (name: string): ReadonlyArray<OrchestratorFixtureInputStep> => {
   const message = (text: string) => ({ type: "message", text }) as const;

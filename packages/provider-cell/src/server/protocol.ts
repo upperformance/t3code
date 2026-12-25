@@ -350,6 +350,13 @@ export const cellProjectName = (prefix: string, threadId: string): Effect.Effect
     }),
   );
 
+/**
+ * A cell has one conversation, and T3 may ask for a new native thread in it, so a native thread is
+ * named by the project and, after a `#`, a tag of its own.
+ */
+export const cellThreadProject = (nativeThreadId: string): string =>
+  nativeThreadId.replace(/#.*$/, "");
+
 export function cellProbeProjectName(prefix: string): string {
   return `${prefix}probe`;
 }

@@ -1,5 +1,5 @@
 export { makeCellAdapter } from "./server/adapter.ts";
-export { CellEvent, CellState } from "./server/protocol.ts";
+export { CellEvent, CellState, cellThreadProject } from "./server/protocol.ts";
 export { checkCellProviderStatus } from "./server/status.ts";
 export {
   CellTransportError,
