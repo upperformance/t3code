@@ -8,6 +8,7 @@ import {
   NodeId,
   ProjectId,
   ProviderSessionId,
+  ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
   RunId,
@@ -51,6 +52,7 @@ import {
 import { makeReplayCellTransport } from "../testing/replayTransport.ts";
 import { makeCellAdapter, type CellAdapterOptions } from "./adapter.ts";
 import { CELL_RUNTIME_MODE_MESSAGE } from "./errors.ts";
+import * as messages from "./messages.ts";
 import { CELL_PROVIDER, cellProjectName } from "./protocol.ts";
 import { checkCellProviderStatus } from "./status.ts";
 import { CellTransportError, makeHttpCellTransport, type CellTransport } from "./transport.ts";
@@ -733,6 +735,61 @@ describe.concurrent("CellAdapter over the fake cell", () => {
       assert.deepEqual(later.providerThread.nativeThreadRef, renamed.nativeThreadRef);
       yield* ask(later, later.providerThread, "Three", 2);
       assert.deepEqual(fake.prompts(project), ["One", "Two", "Three"]);
+    }).pipe(Effect.scoped, Effect.provide(liveLayer)),
+  );
+
+  it.live("a fresh session in a cell with a conversation is refused once, with the way out", () =>
+    Effect.gen(function* () {
+      const fake = yield* fakeCell();
+      const made = yield* makeAdapter(yield* liveTransport, fake.baseUrl);
+      const project = yield* cellProjectName("t3-", THREAD_ID);
+      const harness = yield* openHarness(made);
+      const fresh = {
+        threadId: THREAD_ID,
+        modelSelection: defaultModel,
+        runtimePolicy: fullAccess,
+        existingProviderThread: {
+          ...harness.providerThread,
+          id: ProviderThreadId.make("provider-thread-fresh"),
+          nativeThreadRef: null,
+        },
+      };
+      // The first message of a thread is one to T3 as well, and the cell is empty.
+      const empty = yield* harness.runtime.ensureThread(fresh);
+      assert.equal((yield* ask(harness, empty, "One")).status, "completed");
+      const later = yield* openHarness(made, {
+        providerSessionId: ProviderSessionId.make("session-cell-2"),
+        resume: fresh.existingProviderThread,
+      });
+      const cleared = [
+        [harness, yield* harness.runtime.ensureThread(fresh)],
+        [later, later.providerThread],
+      ] as const;
+      for (const [index, [session, row]] of cleared.entries()) {
+        const refused = yield* ask(session, row, "Clear", 1);
+        assert.equal(failureOf(refused)?.message, messages.FRESH_SESSION_MESSAGE);
+        assert.isTrue(refused.status === "failed" && refused.promptDropped);
+        assert.equal((yield* ask(session, row, `Again ${index}`, 2)).status, "completed");
+      }
+      // What T3 recovers carries its history, although no handoff is on the row yet.
+      const recovered = [
+        { ...fresh, forceNewNativeThread: true },
+        {
+          ...fresh,
+          existingProviderThread: { ...fresh.existingProviderThread, status: "error" as const },
+        },
+      ];
+      for (const [index, input] of recovered.entries()) {
+        const row = yield* harness.runtime.ensureThread(input);
+        assert.equal((yield* ask(harness, row, `Recovered ${index}`)).status, "completed");
+      }
+      assert.deepEqual(fake.prompts(project), [
+        "One",
+        "Again 0",
+        "Again 1",
+        "Recovered 0",
+        "Recovered 1",
+      ]);
     }).pipe(Effect.scoped, Effect.provide(liveLayer)),
   );
 

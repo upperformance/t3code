@@ -42,6 +42,10 @@ one without a URL can do nothing.
   `ensureThread` and `resumeThread` because T3 does not show why `openSession` failed.
 - **Native forks, rewinds, thread snapshots.** A fork or a side chat becomes a new cell that gets
   the conversation as a handoff and none of the files.
+- **A fresh session in a thread**, as `/clear` or a schedule asks for one. The cell has one
+  conversation, and only `POST /reset` ends it, for its page too. The adapter refuses the turn once,
+  told by a new row without a handoff, and says what to do instead. A recovery of T3's asks for a new
+  native thread as well, but forces it or found the row broken, and brings the history with it.
 - **Steering.** The cell takes one prompt at a time, so a message meant for the running turn stops
   it and starts the next.
 - **`/compact` and prepared summaries.** The cell shortens its own transcript before a model request

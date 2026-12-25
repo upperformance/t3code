@@ -18,6 +18,8 @@ export const RESET_MESSAGE =
   "The cell conversation was reset from another client while the turn ran.";
 export const UNNAMED_RUN_MESSAGE =
   "The cell accepted the prompt without naming its run and the number of its first event, so T3 cannot tell which output is this turn's. Its result stays in the cell; send another message to continue there.";
+export const FRESH_SESSION_MESSAGE =
+  "A cell has one conversation, so T3 Code cannot start a fresh session in this thread, and nothing was sent. Send the message again to go on in the conversation as it is. To start over, choose New conversation on the cell's page first, or start a new thread.";
 export const ATTACHMENTS_MESSAGE =
   "Cell threads cannot receive attachments yet. Send the message without them.";
 

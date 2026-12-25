@@ -69,6 +69,7 @@ import {
   type CellRefusal,
   type CellRunEvent,
   type CellRunUsage,
+  type CellState,
   type CellTask,
 } from "./protocol.ts";
 import {
@@ -343,6 +344,8 @@ export const makeCellAdapter = Effect.fn("makeCellAdapter")(function* (
       let thread: OrchestrationV2ProviderThread | undefined;
       let active: ActiveTurn | undefined;
       let lastTurnId: ProviderTurnId | undefined;
+      /** The next prompt opens a session that T3 takes for a fresh one, and the cell has a conversation. */
+      let occupied = false;
       /** The restart continuation a restored run waits for. */
       let restartRunId: RunId | undefined;
       let socketFiber: Fiber.Fiber<void> | undefined;
@@ -1368,6 +1371,24 @@ export const makeCellAdapter = Effect.fn("makeCellAdapter")(function* (
         const mismatch = modelMismatch(model);
         return mismatch === undefined ? Effect.void : Effect.fail(mismatch);
       };
+      /**
+       * `/clear` or a schedule starts a fresh session: a new row, for which T3 has no history. To
+       * recover a thread T3 forces a new native one, or found the row's marked broken.
+       */
+      const checkOccupied = (
+        {
+          existingProviderThread: row,
+          forceNewNativeThread,
+        }: ProviderAdapter.ProviderAdapterEnsureThreadInput,
+        { turns = 0 }: CellState,
+      ) => {
+        occupied =
+          row?.nativeThreadRef === null &&
+          row.handoffIds.length === 0 &&
+          row.status !== "error" &&
+          forceNewNativeThread !== true &&
+          turns > 0;
+      };
       const attach = Effect.fnUntraced(function* (
         requested: string,
         args: ProviderAdapter.ProviderAdapterEnsureThreadInput,
@@ -1377,6 +1398,7 @@ export const makeCellAdapter = Effect.fn("makeCellAdapter")(function* (
         tenantModel = state.model;
         yield* checkModel(args.modelSelection.model);
         const existing = args.existingProviderThread;
+        checkOccupied(args, state);
         const restored = readRestoredRun(existing?.nativeConversationHeadRef);
         // Queued like a wake, so what the cell still sends for it is kept, but offered only once no
         // restart continuation came for it.
@@ -1489,6 +1511,12 @@ export const makeCellAdapter = Effect.fn("makeCellAdapter")(function* (
             return yield* protocolError("Open a new session to attach another cell");
           }
           yield* checkModel(args.modelSelection.model);
+          if (existing?.nativeThreadRef === null) {
+            const state = yield* readState().pipe(
+              Effect.catchTags({ CellAccessLost: ({ refused }) => Effect.fail(refused) }),
+            );
+            checkOccupied(args, state);
+          }
           return { ...thread, nativeThreadRef: nativeRef(requested, "strong") };
         }
         return yield* attach(requested, args).pipe(
@@ -1601,6 +1629,10 @@ export const makeCellAdapter = Effect.fn("makeCellAdapter")(function* (
         modelSelection,
         message,
       }: ProviderAdapter.ProviderAdapterTurnInput): TurnFailure | undefined => {
+        if (occupied) {
+          occupied = false;
+          return { message: messages.FRESH_SESSION_MESSAGE, class: "validation_error" };
+        }
         if (runtimePolicy.runtimeMode !== FULL_ACCESS) {
           return { message: CELL_RUNTIME_MODE_MESSAGE, class: "permission_error" };
         }
