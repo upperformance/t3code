@@ -41,6 +41,7 @@ Providers enforce permissions differently, and some read-only actions proceed ev
 - **Kiro**: Only **Supervised** and **Full access** (other modes fall back to Supervised). In Supervised, Kiro also asks you to review turn file changes; see [Kiro](./providers-kiro.md#permission-modes).
 - **Antigravity**: May still send native approval prompts in **Full access**.
 - **GitHub Copilot**: In every mode, reads workspace files and runs commands it considers read-only without asking; see [GitHub Copilot](./providers-copilot.md#permission-modes).
+- **Cell**: Only **Full access**: the cell is its own sandbox and asks nothing. A thread in another mode does not run; its message fails and says to switch.
 - **ACP Registry agents**: T3 Code answers their approval requests according to the selected mode; see [ACP Registry permissions](./providers-acp.md#permissions-and-terminals).
 
 See the [provider guides](./install.md#providers) for provider-specific setup and limits.
