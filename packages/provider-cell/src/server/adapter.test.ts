@@ -1647,6 +1647,11 @@ describe.concurrent("CellAdapter against a tenant with the login on", () => {
         assert.equal(wrong.status, "error");
         assert.include(wrong.message ?? "", "refused T3's access token");
         assert.include(wrong.message ?? "", "the session is not signed by this server");
+        const quoting = yield* fakeCell();
+        quoting.revokeToken("authorization: Bearer secret-token");
+        const quoted = yield* checkCellProviderStatus(settingsFor(quoting.baseUrl), transport);
+        assert.include(quoted.message ?? "", "authorization: Bearer [token]");
+        assert.notInclude(quoted.message ?? "", "secret-token");
         const good = yield* checkCellProviderStatus(settingsFor(fake.baseUrl), transport);
         assert.equal(good.status, "ready");
         assert.equal(good.auth.status, "authenticated");

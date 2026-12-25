@@ -97,5 +97,8 @@ export const cellAccessError = (input: {
     baseUrl: input.baseUrl.replace(/\/+$/, ""),
     status: input.status === CELL_SESSION_CLOSE ? 401 : input.status,
     tokenSet: input.token !== "",
-    said: cellRefusalText(input.body),
+    // A server that quotes the request must not bring the token into a thread or a status.
+    said: cellRefusalText(
+      input.token === "" ? input.body : input.body.replaceAll(input.token, "[token]"),
+    ),
   });
