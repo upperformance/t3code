@@ -1,4 +1,14 @@
-export { CellEvent, CellState } from "./server/protocol.ts";
+export { makeCellAdapter } from "./server/adapter.ts";
+export { CellEvent, CellState, cellThreadProject } from "./server/protocol.ts";
+export { checkCellProviderStatus } from "./server/status.ts";
+export {
+  CellTransportError,
+  makeHttpCellTransport,
+  type CellHttpRequest,
+  type CellHttpResponse,
+  type CellSocketConnection,
+  type CellTransport,
+} from "./server/transport.ts";
 export {
   startFakeCellServer,
   type FakeCellServer,

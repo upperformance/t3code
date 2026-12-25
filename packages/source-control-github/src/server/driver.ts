@@ -1,4 +1,7 @@
-import { SourceControlSignInError, type SourceControlProviderKind } from "@t3tools/contracts";
+import {
+  SourceControlSignInError,
+  type SourceControlProviderKind,
+} from "@t3tools/contracts/sourceControl";
 import {
   defineSourceControlDriver,
   withOwnServices,
@@ -6,15 +9,19 @@ import {
 } from "@t3tools/source-control-core/server/driver";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as HttpClient from "effect/http/HttpClient";
 
 import { definition } from "../shared/definition.ts";
 
+import * as GitHubAgentEnvironment from "./gitHubAgentEnvironment.ts";
 import * as GitHubAppAccess from "./GitHubAppAccess.ts";
 import * as GitHubAppSignIn from "./GitHubAppSignIn.ts";
 import * as GitHubMediaFetch from "./gitHubMediaFetch.ts";
 import * as GitHubPullRequestApi from "./GitHubPullRequestApi.ts";
 import * as GitHubPullRequestProvider from "./GitHubPullRequestProvider.ts";
 import * as GitHubRest from "./GitHubRest.ts";
+import * as GitHubHttpClient from "./GitHubHttpClient.ts";
+import * as GitHubIssueTracker from "./GitHubIssueTracker.ts";
 import * as GitHubSourceControlProvider from "./GitHubSourceControlProvider.ts";
 
 // `GitHubRest.layerWithDependencies` carries the quota reserve every GitHub reader shares, so it
@@ -22,6 +29,7 @@ import * as GitHubSourceControlProvider from "./GitHubSourceControlProvider.ts";
 const services = GitHubPullRequestApi.layer.pipe(
   Layer.provideMerge(GitHubAppAccess.layer),
   Layer.provideMerge(GitHubRest.layerWithDependencies),
+  Layer.provideMerge(GitHubHttpClient.layer),
 );
 
 const makeSignIn = Effect.gen(function* () {
@@ -94,18 +102,28 @@ export const makeStarRepository = Effect.gen(function* () {
   );
 });
 
-const makeInstance = Effect.all({
-  sourceControl: GitHubSourceControlProvider.make,
-  discovery: GitHubSourceControlProvider.makeDiscovery,
-  pullRequests: GitHubPullRequestProvider.make,
-  fetchMedia: GitHubMediaFetch.make,
-  signIn: makeSignIn,
-  isRepositoryStarred: makeIsRepositoryStarred,
-  starRepository: makeStarRepository,
+const makeInstance = Effect.gen(function* () {
+  const mediaHttpClient = yield* HttpClient.HttpClient;
+  return yield* withOwnServices(
+    Effect.all({
+      sourceControl: GitHubSourceControlProvider.make,
+      discovery: GitHubSourceControlProvider.makeDiscovery,
+      pullRequests: GitHubPullRequestProvider.make,
+      issues: GitHubIssueTracker.make,
+      fetchMedia: GitHubMediaFetch.make.pipe(
+        Effect.provideService(HttpClient.HttpClient, mediaHttpClient),
+      ),
+      signIn: makeSignIn,
+      isRepositoryStarred: makeIsRepositoryStarred,
+      starRepository: makeStarRepository,
+      agentEnvironment: GitHubAgentEnvironment.make,
+    }),
+    services,
+  );
 });
 
 export const driver = defineSourceControlDriver({
   kind: definition.kind,
   definition,
-  make: withOwnServices(makeInstance, services),
+  make: makeInstance,
 });

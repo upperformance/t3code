@@ -2,10 +2,13 @@ import {
   DEFAULT_BROWSER_PROFILE_ID,
   resolveBrowserProfiles,
   type BrowserProfile,
-  type DesktopPreviewTabDefaults,
-  type PreviewAppearancePreference,
-  type PreviewViewportSetting,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/browserProfile";
+import type { DesktopPreviewTabDefaults } from "@t3tools/contracts/ipc";
+import type {
+  PreviewAppearancePreference,
+  PreviewViewportSetting,
+  PreviewZoomFactor,
+} from "@t3tools/contracts/preview";
 
 import {
   ensureClientSettingsHydrated,
@@ -17,7 +20,7 @@ import { resolveResponsiveBrowserViewportSize } from "./browserViewportLayout";
 
 export interface BrowserDefaults {
   readonly viewport: PreviewViewportSetting;
-  readonly zoomFactor: number;
+  readonly zoomFactor: PreviewZoomFactor;
   readonly appearance: PreviewAppearancePreference;
   readonly autoShowFloatingPreview: boolean;
   readonly profiles: ReadonlyArray<BrowserProfile>;
@@ -26,7 +29,7 @@ export interface BrowserDefaults {
 
 const toBrowserDefaults = (settings: {
   readonly browserDefaultViewport: PreviewViewportSetting;
-  readonly browserDefaultZoomFactor: number;
+  readonly browserDefaultZoomFactor: PreviewZoomFactor;
   readonly browserDefaultAppearance: PreviewAppearancePreference;
   readonly browserAutoShowFloatingPreview: boolean;
   readonly browserProfiles: ReadonlyArray<BrowserProfile>;

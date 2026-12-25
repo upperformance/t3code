@@ -1,8 +1,4 @@
-/**
- * The network boundary of the adapter: plain HTTP requests and a WebSocket
- * that yields text frames. Replay fixtures and the recorder substitute this
- * interface, so everything above it runs unchanged in tests.
- */
+/** The adapter's network boundary; replay fixtures and the recorder substitute it. */
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
@@ -110,6 +106,10 @@ export const makeHttpCellTransport: Effect.Effect<
             }),
         ),
       );
+      // The cell ignores an empty message. Until the client has sent something, workerd keeps a
+      // connection the cell closed, so a close, and the code that ends access, came 30 s late.
+      const writer = yield* socket.writer;
+      yield* writer.write("").pipe(Effect.ignore);
       return {
         pull: reader.pull.pipe(
           Effect.map((frames) =>

@@ -1,10 +1,14 @@
 import { useAtomValue } from "@effect/atom-react";
+import { MarkedText, messageFromError, translatableMessage } from "@t3tools/client-runtime/errors";
 import { videoMimeType } from "@t3tools/shared/video";
 import * as Effect from "effect/Effect";
+import { getMessages, msg } from "gt-react-native";
 import * as Equal from "effect/Equal";
 import * as Hash from "effect/Hash";
 import * as Option from "effect/Option";
-import { Atom, AsyncResult } from "effect/reactivity";
+import * as Schema from "effect/Schema";
+import * as Atom from "effect/reactivity/Atom";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 
 import type { FileBackedComposerAttachment } from "./composerImages";
 import { resolveOwnedComposerAttachmentFileUri } from "./composerAttachmentFiles";
@@ -62,7 +66,12 @@ export async function loadLocalAttachmentPreview(
   } catch (cause) {
     release();
     if (signal.aborted) return null;
-    throw new Error("This attachment is no longer available. Attach the file again.", { cause });
+    throw new Error(
+      (await getMessages())(msg("This attachment is no longer available. Attach the file again.")),
+      {
+        cause,
+      },
+    );
   }
 }
 
@@ -84,6 +93,15 @@ class LocalAttachmentPreviewKey implements Equal.Equal {
   }
 }
 
+class LocalAttachmentPreviewLoadError extends Schema.TaggedError<LocalAttachmentPreviewLoadError>()(
+  "LocalAttachmentPreviewLoadError",
+  {
+    message: Schema.String,
+    i18nMessage: Schema.optionalKey(MarkedText),
+    cause: Schema.Defect(),
+  },
+) {}
+
 const localAttachmentPreviewFamily = Atom.family((key: LocalAttachmentPreviewKey) =>
   Atom.make(
     // The lease lives as long as the atom: unmounting the last reader (or a
@@ -92,8 +110,18 @@ const localAttachmentPreviewFamily = Atom.family((key: LocalAttachmentPreviewKey
       Effect.tryPromise({
         try: (signal) => loadLocalAttachmentPreview(key.attachment, signal),
         catch: (cause) =>
-          cause instanceof Error ? cause : new Error("The local file is unavailable."),
-      }).pipe(Effect.flatMap((file) => (file === null ? Effect.interrupt : Effect.succeed(file)))),
+          new LocalAttachmentPreviewLoadError({
+            ...(cause instanceof Error
+              ? messageFromError(cause)
+              : translatableMessage(msg("The local file is unavailable."))),
+            cause,
+          }),
+      }).pipe(
+        Effect.filterOrElse(
+          (file) => file !== null,
+          () => Effect.interrupt,
+        ),
+      ),
       (file) => Effect.sync(file.dispose),
     ),
   ).pipe(Atom.withLabel(`local-attachment-preview:${key.attachment.id}`)),

@@ -1,17 +1,20 @@
-// @effect-diagnostics nodeBuiltinImport:off globalTimers:off - a recorder: it drives live I/O under the test clock.
 /**
  * Records a `cell.http-ws` transcript for one fixture against a cell (`--url`) or the fake cell, then
  * verifies it by replay; it lands at `<path>.partial` and replaces `<path>` only once verified.
  * Usage and flags: docs/internals/provider-cell.md (Testing).
  */
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeWS from "@effect/platform-node/NodeWS";
-import type { ProviderReplayEntry, ProviderReplayTranscript } from "@t3tools/contracts";
-import { makeHttpCellTransport } from "@t3tools/provider-cell/server";
+import type {
+  ProviderReplayEntry,
+  ProviderReplayTranscript,
+} from "@t3tools/contracts/orchestrationV2";
 import { CellSettings } from "@t3tools/provider-cell/settings";
 import {
   CELL_REPLAY_PROTOCOL,
+  makeHttpCellTransport,
   makeRecordingCellTransport,
   startFakeCellServer,
 } from "@t3tools/provider-cell/testing";
@@ -22,7 +25,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
-import { TestClock } from "effect/testing";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
@@ -30,11 +33,14 @@ import {
   CELL_PROVIDER_KIND,
   CellOrchestratorReplayHarness,
   layer as cellReplayLayer,
-} from "../src/orchestration-v2/Adapters/CellAdapterV2.testkit.ts";
-import { provideDeterministicTestRuntime } from "../src/orchestration-v2/testkit/DeterministicRuntime.ts";
-import { ORCHESTRATOR_REPLAY_FIXTURES } from "../src/orchestration-v2/testkit/fixtures/index.ts";
-import { materializeFixtureInput } from "../src/orchestration-v2/testkit/fixtures/shared.ts";
-import { runOrchestratorV2ProviderReplayScenario } from "../src/orchestration-v2/testkit/ProviderReplayHarness.ts";
+} from "../src/orchestration-v2/Adapters/CellAdapter.testkit.ts";
+import { provideDeterministicTestRuntime } from "../testkit/DeterministicRuntime.ts";
+import { ORCHESTRATOR_REPLAY_FIXTURES } from "../testkit/fixtures/index.ts";
+import { materializeFixtureInput } from "../testkit/fixtures/shared.ts";
+import {
+  enabledInstanceSettings,
+  runOrchestratorV2ProviderReplayScenario,
+} from "../testkit/ProviderReplayHarness.ts";
 
 const CLOCK_TICK = Duration.millis(20);
 
@@ -108,14 +114,20 @@ const record = Effect.gen(function* () {
   const liveTransport = yield* makeHttpCellTransport;
   const fixtureInput = fixture.buildInput();
   const entries: Array<ProviderReplayEntry> = [];
-  const materializeInput = materializeFixtureInput({
-    scenario: fixture.name,
-    fixtureInput,
-    driver: variant.driver,
-    modelSelection: variant.modelSelection,
-  }).pipe(Effect.provide(IdAllocator.layer));
-  const continuationOptions =
-    variant.runContinuationWorker === true ? { runContinuationWorker: true } : {};
+  const materializeInput = (steps = fixtureInput.steps) =>
+    materializeFixtureInput({
+      scenario: fixture.name,
+      fixtureInput: { ...fixtureInput, steps },
+      driver: variant.driver,
+      modelSelection: variant.modelSelection,
+    }).pipe(Effect.provide(IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layer))));
+  // A live command takes a while to start, and it is what a Stop has to interrupt.
+  const liveSteps = fixtureInput.steps.map((step) =>
+    step.type === "interrupt"
+      ? { ...step, waitForTurnItemType: "command_execution" as const }
+      : step,
+  );
+  const options = { settings: enabledInstanceSettings(variant) };
 
   yield* Effect.gen(function* () {
     yield* followWallClock.pipe(Effect.forkScoped);
@@ -123,7 +135,7 @@ const record = Effect.gen(function* () {
       `cell-record-${fixture.name}`,
       fixtureInput.workspaceFiles,
     );
-    const materialized = yield* materializeInput;
+    const materialized = yield* materializeInput(liveSteps);
     const recorded = yield* runOrchestratorV2ProviderReplayScenario(
       {
         name: `${fixture.name}/cell:record`,
@@ -144,17 +156,17 @@ const record = Effect.gen(function* () {
         decodeTranscript: (transcript: ProviderReplayTranscript) => Effect.succeed(transcript),
         // The gate paces the recording like its replay: a gated child result
         // waits for the step that releases it, so the fixture's run order holds.
-        makeProviderAdapterRegistryLayer: (_transcript, options) =>
+        makeProviderAdapterRegistryLayer: (_transcript, layerOptions) =>
           cellReplayLayer({
             transport: makeRecordingCellTransport(
               liveTransport,
               entries,
-              options?.replayGate === undefined ? {} : { gate: options.replayGate },
+              layerOptions?.replayGate === undefined ? {} : { gate: layerOptions.replayGate },
             ),
             settings,
           }),
       },
-      continuationOptions,
+      options,
     );
     for (const projection of recorded.projections.values()) {
       yield* Console.log(
@@ -187,7 +199,7 @@ const record = Effect.gen(function* () {
   yield* fs.writeFileString(partialPath, encodeTranscriptNdjson(transcript));
   yield* Effect.gen(function* () {
     const replayWorkspace = yield* checkpointWorkspace(fixture.name, fixtureInput.workspaceFiles);
-    const materialized = yield* materializeInput;
+    const materialized = yield* materializeInput();
     const replayResult = yield* runOrchestratorV2ProviderReplayScenario(
       {
         name: `${fixture.name}/cell:verify`,
@@ -198,7 +210,7 @@ const record = Effect.gen(function* () {
         runtimePolicyOverride: { ...variant.runtimePolicyOverride, cwd: replayWorkspace },
       },
       CellOrchestratorReplayHarness,
-      continuationOptions,
+      options,
     );
     variant.assertOutput(replayResult, transcript);
   }).pipe(

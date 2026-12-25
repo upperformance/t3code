@@ -1,169 +1,126 @@
-import { ProviderDriverKind } from "@t3tools/contracts";
 import * as NodeWS from "@effect/platform-node/NodeWS";
-import * as Effect from "effect/Effect";
-import * as Schema from "effect/Schema";
-import * as HttpClient from "effect/http/HttpClient";
-
-import {
-  ProviderAdapterDriverCreateError,
-  type ProviderAdapterDriver,
-} from "@t3tools/provider-core/server/adapterDriver";
+import { TextGenerationError } from "@t3tools/contracts/git";
 import {
   defaultProviderContinuationIdentity,
   type ProviderDriver,
   type ProviderInstance,
 } from "@t3tools/provider-core/server/driver";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
-import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
+import { makeLazyProviderAdapter } from "@t3tools/provider-core/server/lazyAdapter";
+import type { ProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenance";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
-import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
-import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
-import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import type * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import {
   haveProviderSnapshotSettingsChanged,
   makeProviderSnapshotSettingsSource,
   type ProviderSnapshotSettings,
 } from "@t3tools/provider-core/server/snapshotSettings";
-import type { ProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenance";
+import { fromRunner } from "@t3tools/provider-core/server/textGenerationOperations";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import type * as HttpClient from "effect/http/HttpClient";
 
 import { CellSettings } from "../settings.ts";
-import { makeCellAdapterV2 } from "./adapter.ts";
+import type { CellAdapterDriverEnv } from "./adapter.ts";
+import { CellProviderCapabilities } from "./capabilities.ts";
+import { CELL_PROVIDER } from "./protocol.ts";
 import { checkCellProviderStatus, makePendingCellProvider } from "./status.ts";
-import { cellTextGeneration } from "./textGeneration.ts";
 import { makeHttpCellTransport } from "./transport.ts";
 
-const DRIVER_KIND = ProviderDriverKind.make("cell");
-const decodeCellSettings = Schema.decodeSync(CellSettings);
+const decodeSettings = Schema.decodeSync(CellSettings);
 
 /** Nothing on the environment to update: the cell runs on the tenant. */
 const MAINTENANCE: ProviderMaintenanceCapabilities = {
-  provider: DRIVER_KIND,
+  provider: CELL_PROVIDER,
   packageName: null,
   update: null,
   latestVersion: null,
 };
 
-export type CellAdapterV2DriverEnv =
-  | IdAllocator.IdAllocatorV2
-  | HttpClient.HttpClient
-  | ProviderEventLoggers.ProviderEventLoggers;
-
-export type CellDriverEnv = CellAdapterV2DriverEnv | ProviderHost.ProviderHost;
-
-const makeTransport = makeHttpCellTransport.pipe(
-  // The ws-backed constructor carries the bearer token on the handshake; the global one cannot.
-  Effect.provide(NodeWS.layerWebSocketConstructor),
+// See `supportsTextGeneration` in status.ts.
+const unsupportedTextGeneration = fromRunner("CellTextGeneration", ({ operation }) =>
+  Effect.fail(
+    new TextGenerationError({
+      operation,
+      detail:
+        "Cell threads cannot generate text. Choose another provider for titles, commit messages, and pull requests.",
+    }),
+  ),
 );
 
-const CellAdapterV2Driver: ProviderAdapterDriver<CellSettings, CellAdapterV2DriverEnv> = {
-  driverKind: DRIVER_KIND,
-  configSchema: CellSettings,
-  defaultConfig: () => decodeCellSettings({}),
-  create: Effect.fn("CellAdapterV2Driver.create")(
-    function* ({ instanceId, enabled, config }) {
-      const eventLoggers = yield* ProviderEventLoggers.ProviderEventLoggers;
-      const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
-      const transport = yield* makeTransport;
-      return yield* makeCellAdapterV2({
-        instanceId,
-        settings: { ...config, enabled },
-        transport,
-        ...(eventLoggers.native ? { nativeEventLogger: eventLoggers.native } : {}),
-        continuationRequests,
-      });
-    },
-    (effect, { instanceId }) =>
-      effect.pipe(
-        Effect.mapError(
-          (cause) =>
-            new ProviderAdapterDriverCreateError({
-              driver: DRIVER_KIND,
-              instanceId,
-              detail: "Failed to build the cell orchestration adapter.",
-              cause,
-            }),
-        ),
-      ),
-  ),
-};
+export type CellDriverEnv =
+  | CellAdapterDriverEnv
+  | HttpClient.HttpClient
+  | ProviderHost.ProviderHost;
 
 export const CellDriver: ProviderDriver<CellSettings, CellDriverEnv> = {
-  driverKind: DRIVER_KIND,
+  driverKind: CELL_PROVIDER,
   metadata: { displayName: "Cell", supportsMultipleInstances: true, hasDefaultInstance: false },
   configSchema: CellSettings,
-  defaultConfig: () => decodeCellSettings({}),
+  defaultConfig: () => decodeSettings({}),
   create: Effect.fn("CellDriver.create")(function* ({
     instanceId,
     displayName,
     accentColor,
-    environment,
     enabled,
     config,
   }) {
-    const effectiveConfig = { ...config, enabled } satisfies CellSettings;
+    const settings = { ...config, enabled } satisfies CellSettings;
     const continuationIdentity = defaultProviderContinuationIdentity({
-      driverKind: DRIVER_KIND,
+      driverKind: CELL_PROVIDER,
       instanceId,
     });
     const stampIdentity = withInstanceIdentity({
       instanceId,
-      driverKind: DRIVER_KIND,
+      driverKind: CELL_PROVIDER,
       displayName,
       accentColor,
       continuationGroupKey: continuationIdentity.continuationKey,
     });
-    const transport = yield* makeTransport;
-    const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
+    const transport = yield* makeHttpCellTransport.pipe(
+      // The ws-backed constructor carries the bearer token on the handshake; the global one cannot.
+      Effect.provide(NodeWS.layerWebSocketConstructor),
+    );
+    const snapshotSettings = yield* makeProviderSnapshotSettingsSource(settings);
     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<CellSettings>>({
       resolveMaintenance: () => Effect.succeed(MAINTENANCE),
       getSettings: snapshotSettings.getSettings,
       streamSettings: snapshotSettings.streamSettings,
       haveSettingsChanged: haveProviderSnapshotSettingsChanged,
-      initialSnapshot: (settings) =>
-        makePendingCellProvider(settings.provider).pipe(Effect.map(stampIdentity)),
-      checkProvider: checkCellProviderStatus(effectiveConfig, transport).pipe(
-        Effect.map(stampIdentity),
-      ),
+      initialSnapshot: (current) =>
+        makePendingCellProvider(current.provider).pipe(Effect.map(stampIdentity)),
+      checkProvider: checkCellProviderStatus(settings, transport).pipe(Effect.map(stampIdentity)),
     }).pipe(
       Effect.mapError(
         (cause) =>
           new ProviderDriverError({
-            driver: DRIVER_KIND,
+            driver: CELL_PROVIDER,
             instanceId,
             detail: "Failed to build the cell snapshot.",
             cause,
           }),
       ),
     );
-    const orchestrationAdapter = yield* CellAdapterV2Driver.create({
+    const orchestrationAdapter = yield* makeLazyProviderAdapter({
       instanceId,
-      displayName,
-      accentColor,
-      environment,
-      enabled,
-      config,
-    }).pipe(
-      Effect.mapError(
-        (cause) =>
-          new ProviderDriverError({
-            driver: DRIVER_KIND,
-            instanceId,
-            detail: "Failed to build the cell orchestration adapter.",
-            cause,
-          }),
-      ),
-    );
+      driver: CELL_PROVIDER,
+      getCapabilities: () => Effect.succeed(CellProviderCapabilities),
+      planSelectionTransition: () => Effect.succeed(turnScopedSelectionTransition()),
+      loadModule: () => import("./adapter.ts"),
+      create: ({ makeCellAdapter }) => makeCellAdapter({ instanceId, settings, transport }),
+    });
     return {
       instanceId,
-      driverKind: DRIVER_KIND,
+      driverKind: CELL_PROVIDER,
       continuationIdentity,
       displayName,
       accentColor,
       enabled,
       snapshot,
       orchestrationAdapter,
-      textGeneration: cellTextGeneration,
+      textGeneration: unsupportedTextGeneration,
     } satisfies ProviderInstance;
   }),
 };

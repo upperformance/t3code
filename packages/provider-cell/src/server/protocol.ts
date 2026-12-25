@@ -3,7 +3,7 @@
  * their run, an older tenant refused before anything is sent. Unknown events are ignored so a newer
  * tenant still works; replies to a client's own socket messages are not modelled.
  */
-import { ProviderDriverKind } from "@t3tools/contracts";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -33,7 +33,7 @@ export class CellProtocolError extends Schema.TaggedError<CellProtocolError>()(
       this.level === null
         ? `a cell protocol older than ${CELL_PROTOCOL_LEVEL}, stating no level`
         : `cell protocol ${this.level}`;
-    return `This cell tenant speaks ${spoken}; this provider needs ${CELL_PROTOCOL_LEVEL}. Update celld on the tenant.`;
+    return `This cell tenant speaks ${spoken}; this provider needs ${CELL_PROTOCOL_LEVEL}. The tenant's operator has to update it.`;
   }
 }
 
@@ -124,6 +124,7 @@ const prompted = { ...runScoped, origin: Schema.Literals(["user", "wake"]) };
 export const CellEvent = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("state"),
+    model: Schema.optional(Schema.String),
     running: Schema.Boolean,
     runId: Schema.NullOr(Schema.String),
     ...identified,
@@ -349,6 +350,13 @@ export const cellProjectName = (prefix: string, threadId: string): Effect.Effect
       return `${prefix}${hex}`;
     }),
   );
+
+/**
+ * A cell has one conversation, and T3 may ask for a new native thread in it, so a native thread is
+ * named by the project and, after a `#`, a tag of its own.
+ */
+export const cellThreadProject = (nativeThreadId: string): string =>
+  nativeThreadId.replace(/#.*$/, "");
 
 export function cellProbeProjectName(prefix: string): string {
   return `${prefix}probe`;

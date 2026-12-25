@@ -1,6 +1,6 @@
 // A scripted OpenAI Responses API for the live cell run: point a cell's OPENAI_BASE_URL at it.
 //   node scripts/live-cell-api.mjs [port=9815] [holdMs=20000]   (CHILD_DELAY_MS=30000 for delete-delegate)
-// The latest user message picks the answer; the prompt table is in docs/internals/provider-cell.md (Testing).
+// The latest user message picks the answer, for the prompts of live-cell-driver.ts and the replay fixtures.
 // Every request is logged with its step and prompt; every answer reports usage (bytes / 4).
 import * as NodeHttp from "node:http";
 

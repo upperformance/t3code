@@ -3,7 +3,7 @@
  * and connects, inbound ones their answers and socket events. The controller walks the transcript
  * in order; a labelled inbound frame can be held by a replay gate until a scenario step frees it.
  */
-import type { ProviderReplayEntry } from "@t3tools/contracts";
+import type { ProviderReplayEntry } from "@t3tools/contracts/orchestrationV2";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
